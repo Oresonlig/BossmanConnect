@@ -96,6 +96,7 @@ class _HomePageState extends State<HomePage> {
   List<Speaker> _speakers = [];
   String? _selected;
   String? _partner;
+  bool _aborting = false;
   Connection? _conn;
   String? _busy; // 'connect' | 'party' | 'unlink' | 'send'
   bool _showDetails = false;
@@ -385,7 +386,7 @@ class _HomePageState extends State<HomePage> {
     try {
       final ok = await _bose.invokeMethod<bool>(method, {'partner': partner}) ?? false;
       final what = method == 'party' ? 'Party mode' : 'Unlink';
-      _addLog(ok ? '$what ✔' : '$what failed ✘');
+      _addLog(ok ? '$what ✔' : (_aborting ? '$what aborted' : '$what failed ✘'));
       final c = _conn;
       if (ok && c != null && mounted) {
         // Markera direkt i stället för att fråga högtalaren: den är upptagen strax efter en
@@ -402,7 +403,24 @@ class _HomePageState extends State<HomePage> {
     } on PlatformException catch (e) {
       _addLog(e.message ?? e.code);
     } finally {
-      if (mounted) setState(() => _busy = null);
+      if (mounted) {
+        setState(() {
+          _busy = null;
+          _aborting = false;
+        });
+      }
+    }
+  }
+
+  /// ABORT under LINKING (Niklas 2026-11-28). Native-sidan avbryter vid nästa kontrollpunkt.
+  Future<void> _abortParty() async {
+    if (_busy != 'party' || _aborting) return;
+    setState(() => _aborting = true);
+    _addLog('Aborting …');
+    try {
+      await _bose.invokeMethod('abort');
+    } on PlatformException catch (e) {
+      _addLog(e.message ?? e.code);
     }
   }
 
@@ -743,14 +761,23 @@ class _HomePageState extends State<HomePage> {
             onPressed: _partner == null || _busy != null ? null : () => _partyAction('party'),
           ),
           const SizedBox(height: 2),
-          TextButton.icon(
-            style: TextButton.styleFrom(foregroundColor: _muted),
-            onPressed: _partner == null || _busy != null ? null : () => _partyAction('unlink'),
-            icon: unlinking
-                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.call_split_rounded, size: 18),
-            label: Text(unlinking ? 'UNLINKING …' : 'UNLINK', style: const TextStyle(letterSpacing: 1.2)),
-          ),
+          // Under LINKING blir UNLINK-raden en ABORT-knapp (samma plats, ingen ny layout).
+          if (partying)
+            TextButton.icon(
+              style: TextButton.styleFrom(foregroundColor: _muted),
+              onPressed: _aborting ? null : _abortParty,
+              icon: const Icon(Icons.close_rounded, size: 18),
+              label: Text(_aborting ? 'ABORTING …' : 'ABORT', style: const TextStyle(letterSpacing: 1.2)),
+            )
+          else
+            TextButton.icon(
+              style: TextButton.styleFrom(foregroundColor: _muted),
+              onPressed: _partner == null || _busy != null ? null : () => _partyAction('unlink'),
+              icon: unlinking
+                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.call_split_rounded, size: 18),
+              label: Text(unlinking ? 'UNLINKING …' : 'UNLINK', style: const TextStyle(letterSpacing: 1.2)),
+            ),
         ],
       ),
     );

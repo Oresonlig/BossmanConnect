@@ -192,20 +192,41 @@ class BoseSession internal constructor(
         return result
     }
 
-    /** Party link med [partner]. Väntar tills högtalaren bekräftar att partnern anslutit. */
-    fun party(partner: ByteArray, phone: ByteArray): Boolean {
+    /**
+     * Party link med [partner]. Väntar tills högtalaren bekräftar att partnern anslutit.
+     * [aborted] läses var 250:e ms. Avbryts efter länkkommandot skickas 04 02 <partner> (samma som unlink),
+     * så att högtalaren slutar försöka. EJ fälttestat att 04 02 stoppar ett pågående länkförsök.
+     */
+    fun party(partner: ByteArray, phone: ByteArray, aborted: () -> Boolean = { false }): Boolean {
         send(0x04, 0x01, BoseProtocol.OP_START, 0x0D, BoseProtocol.PARTY_MODE, *partner.ints(), *phone.ints())
-        val res = reader.await(15000) { it.isReply(0x04, 0x01) }
+        val res = awaitUnlessAborted(15000, aborted) { it.isReply(0x04, 0x01) }
+        if (aborted()) return abortLink(partner)
         if (res == null) { log("No answer to the link command."); return false }
         if (res.op == BoseProtocol.OP_ERROR) { log("Speaker refused the link command."); return false }
         // 2–6 s efter RESULT i Bose Connects logg.
         log("Waiting for the partner speaker to connect …")
-        val ok = reader.await(25000) {
+        val ok = awaitUnlessAborted(25000, aborted) {
             it.block == 0x04 && it.func == 0x01 && it.op == BoseProtocol.OP_PROCESSING && it.payload.size >= 7 &&
                 it.payload.copyOfRange(0, 6).contentEquals(partner) && it.payload[6].toInt() == 0x01
         }
+        if (ok == null && aborted()) return abortLink(partner)
         log(if (ok != null) "Partner connected." else "Partner never confirmed the connection.")
         return ok != null
+    }
+
+    private fun awaitUnlessAborted(millis: Long, aborted: () -> Boolean, match: (Frame) -> Boolean): Frame? {
+        val end = System.currentTimeMillis() + millis
+        while (System.currentTimeMillis() < end) {
+            reader.await(250, match)?.let { return it }
+            if (aborted()) return null
+        }
+        return null
+    }
+
+    private fun abortLink(partner: ByteArray): Boolean {
+        log("Aborted – telling the speaker to drop the link attempt …")
+        unlink(partner)
+        return false
     }
 
     fun unlink(partner: ByteArray): Boolean {

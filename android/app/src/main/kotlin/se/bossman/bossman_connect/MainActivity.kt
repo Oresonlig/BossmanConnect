@@ -41,6 +41,9 @@ class MainActivity : FlutterActivity() {
     /** A2DP-proxyn: LÄSER om telefonens ljud går till en enhet (publikt API). Ansluta ljud kan en app inte. */
     private var a2dp: BluetoothProfile? = null
 
+    /** ABORT under pågående PARTY (Niklas 2026-11-28: dottern tryckte PARTY mot fel enhet och det gick inte att stoppa). */
+    @Volatile private var abortParty = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         removeOldUpdateFiles()
@@ -101,7 +104,15 @@ class MainActivity : FlutterActivity() {
                 "connect" -> connect(call.argument<String>("address") ?: "", result)
                 "status" -> onSession(result) { s -> statusOf(s) }
                 "battery" -> onSession(result) { s -> s.battery() ?: -1 }
-                "party" -> onSession(result) { s -> party(s, call.argument<String>("partner")) }
+                "party" -> {
+                    abortParty = false
+                    onSession(result) { s -> party(s, call.argument<String>("partner")) }
+                }
+                // Körs på huvudtråden (I/O-tråden är upptagen med party): sätter bara flaggan som party() läser.
+                "abort" -> {
+                    abortParty = true
+                    result.success(true)
+                }
                 "unlink" -> onSession(result) { s -> unlink(s, call.argument<String>("partner")) }
                 "sendRaw" -> {
                     val cmds = try {
@@ -347,10 +358,18 @@ class MainActivity : FlutterActivity() {
         val phone = s.phone()?.also { prefs.edit().putString("phone", it.toAddress()).apply() }
             ?: parseAddress(prefs.getString("phone", null))?.also { log("Speaker is busy – using the saved phone address") }
             ?: return false.also { log("Speaker is busy and the phone address isn't known yet – try again in a minute.") }
+        if (abortParty) return aborted()
         val paired = makeRoom(s, "the speaker", listOf(phone, partner))
+        if (abortParty) return aborted()
         val partnerLinked = paired?.any { it.connected && it.address.contentEquals(partner) } == true
         if (!partnerLinked) clearPartner(partner, phone)
-        return s.party(partner, phone)
+        if (abortParty) return aborted()
+        return s.party(partner, phone) { abortParty }
+    }
+
+    private fun aborted(): Boolean {
+        log("Aborted before the link command was sent.")
+        return false
     }
 
     /**
