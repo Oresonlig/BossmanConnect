@@ -334,7 +334,9 @@ class MainActivity : FlutterActivity() {
             "firmware" to s.firmware,
             "battery" to (s.battery() ?: -1),
             "phone" to phone?.toAddress(),
+            // Bara Bose-högtalare kan vara party-partner (telefoner står också i listan).
             "partners" to paired
+                .filter { it.speaker }
                 .filterNot { phone != null && it.address.contentEquals(phone) }
                 .map { mapOf("name" to it.name, "address" to it.address.toAddress(), "linked" to it.connected) },
         )
@@ -356,14 +358,18 @@ class MainActivity : FlutterActivity() {
      * Fälttest samma dag: med en annan telefon ansluten till Ninja kom partnern aldrig och Ninja kastade ut
      * kontrollkanalen. Kopplar bort allt anslutet utom [keep]. Returnerar listan (null om högtalaren är upptagen).
      */
-    private fun makeRoom(s: BoseSession, speaker: String, keep: List<ByteArray>): List<PairedDevice>? {
+    private fun makeRoom(
+        s: BoseSession, speaker: String, keep: List<ByteArray>, keepSpeakers: Boolean = false,
+    ): List<PairedDevice>? {
         val paired = try {
             s.paired()
         } catch (e: NoAnswer) {
             log("Couldn't check for other devices on $speaker – continuing.")
             return null
         }
-        for (d in paired.filter { p -> p.connected && keep.none { it.contentEquals(p.address) } }) {
+        for (d in paired.filter { p ->
+            p.connected && !(keepSpeakers && p.speaker) && keep.none { it.contentEquals(p.address) }
+        }) {
             log("${d.name} is connected to $speaker – disconnecting it …")
             if (!s.disconnectDevice(d.address)) log("Couldn't disconnect ${d.name} – continuing.")
         }
@@ -376,15 +382,14 @@ class MainActivity : FlutterActivity() {
      * under pågående party kan störa länken. Når vi inte partnern länkar vi ändå.
      */
     /**
-     * Vid CONNECT: koppla bort andra enheter från huvudhögtalaren. Behåll den här telefonen och den sparade
-     * partnern (en pågående party ska inte brytas). Okänd telefon eller partner → rör ingenting.
+     * Vid CONNECT: koppla bort andra enheter från högtalaren. Behåll den här telefonen och alla Bose-högtalare
+     * (en pågående party ska inte brytas, oavsett vilken högtalare som är värd). Okänd telefon → rör ingenting.
      */
     private fun clearOnConnect(s: BoseSession) {
         val phone = s.phone()?.also { prefs.edit().putString("phone", it.toAddress()).apply() }
             ?: parseAddress(prefs.getString("phone", null))
-        val partner = parseAddress(prefs.getString("partner", null))
-        if (phone == null || partner == null) return
-        makeRoom(s, "the speaker", listOf(phone, partner))
+            ?: return
+        makeRoom(s, "the speaker", listOf(phone), keepSpeakers = true)
     }
 
     @SuppressLint("MissingPermission")

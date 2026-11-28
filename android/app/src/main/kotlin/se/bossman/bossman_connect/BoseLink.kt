@@ -114,7 +114,12 @@ internal class FrameReader(private val input: InputStream, private val log: (Str
     }
 }
 
-class PairedDevice(val address: ByteArray, val name: String, val connected: Boolean)
+/**
+ * [speaker] = Bose-högtalare. Fälttest 2026-11-28: i 04 05-svaret är byten efter adressen C4/C5 för
+ * Ninja och Lantern (0x80 satt, följt av 40 11 + en byte till) men 00/02/03 för telefoner (följt av 02 03).
+ * Utan filtret valde appen fruns telefon som partner och skickade party-kommandot till den.
+ */
+class PairedDevice(val address: ByteArray, val name: String, val connected: Boolean, val speaker: Boolean)
 
 /**
  * En öppen kontrollkanal mot en Bose-högtalare. Hålls öppen så länge appen vill (Bose Connect
@@ -174,9 +179,13 @@ class BoseSession internal constructor(
             val info = reader.await(3000) {
                 it.isReply(0x04, 0x05) && it.payload.size >= 6 && it.payload.copyOfRange(0, 6).contentEquals(addr)
             }
-            val name = if (info != null && info.op == BoseProtocol.OP_STATUS && info.payload.size > 9)
-                String(info.payload, 9, info.payload.size - 9, Charsets.UTF_8) else addr.toAddress()
-            result += PairedDevice(addr, name, (mask shr index) and 1 == 1)
+            val ok = info != null && info.op == BoseProtocol.OP_STATUS && info.payload.size > 9
+            val speaker = ok && (info!!.payload[6].toInt() and 0x80) != 0
+            // Bose-poster har en byte mer före namnet än telefonposter (annars blir namnet "\u0003Ninja").
+            val nameStart = if (speaker) 10 else 9
+            val name = if (ok && info!!.payload.size > nameStart)
+                String(info.payload, nameStart, info.payload.size - nameStart, Charsets.UTF_8) else addr.toAddress()
+            result += PairedDevice(addr, name, (mask shr index) and 1 == 1, speaker)
             index++
             i += 6
         }
