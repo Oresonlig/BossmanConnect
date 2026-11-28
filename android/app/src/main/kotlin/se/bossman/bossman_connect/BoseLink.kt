@@ -82,6 +82,9 @@ class Frame(val block: Int, val func: Int, val op: Int, val payload: ByteArray) 
 internal class FrameReader(private val input: InputStream, private val log: (String) -> Unit) {
     private var buf = ByteArray(0)
 
+    /** Får varje inläst ram (t.ex. låtinfo som högtalaren skickar på eget initiativ). */
+    var onFrame: ((Frame) -> Unit)? = null
+
     /** Väntar på en ram som matchar [match]; loggar allt som kommer. null vid timeout. */
     fun await(millis: Long, match: (Frame) -> Boolean): Frame? {
         val end = System.currentTimeMillis() + millis
@@ -89,6 +92,7 @@ internal class FrameReader(private val input: InputStream, private val log: (Str
             while (true) {
                 val f = next() ?: break
                 log("← $f")
+                try { onFrame?.invoke(f) } catch (_: Exception) {}
                 if (match(f)) return f
             }
             val n = input.available()
@@ -119,6 +123,35 @@ internal class FrameReader(private val input: InputStream, private val log: (Str
  * Ninja och Lantern (0x80 satt, följt av 40 11 + en byte till) men 00/02/03 för telefoner (följt av 02 03).
  * Utan filtret valde appen fruns telefon som partner och skickade party-kommandot till den.
  */
+/**
+ * Låtinfo som högtalaren skickar själv (fälttest 2026-11-28, fyra låtar):
+ *   05 06 07 00                 början
+ *   05 06 03 <len> 00 <text>    titel
+ *   05 06 03 <len> 01 <text>    artist
+ *   05 06 03 <len> 02 <text>    album (högtalaren kapar långa namn)
+ *   05 06 06 00                 slut
+ */
+class NowPlaying {
+    private val parts = arrayOfNulls<String>(3)
+
+    /** Matar in en ram; returnerar (titel, artist, album) när en hel låt kommit, annars null. */
+    fun feed(f: Frame): Triple<String, String, String>? {
+        if (f.block != 0x05 || f.func != 0x06) return null
+        when (f.op) {
+            BoseProtocol.OP_RESULT -> parts.fill(null)
+            BoseProtocol.OP_STATUS -> if (f.payload.isNotEmpty()) {
+                val i = f.payload[0].toInt() and 0xFF
+                if (i in 0..2) parts[i] = String(f.payload, 1, f.payload.size - 1, Charsets.UTF_8)
+            }
+            BoseProtocol.OP_PROCESSING -> {
+                val title = parts[0] ?: return null
+                return Triple(title, parts[1] ?: "", parts[2] ?: "")
+            }
+        }
+        return null
+    }
+}
+
 class PairedDevice(val address: ByteArray, val name: String, val connected: Boolean, val speaker: Boolean)
 
 /**
@@ -147,6 +180,9 @@ class BoseSession internal constructor(
 
     /** Läser in det högtalaren skickat på eget initiativ (loggas). */
     fun pump() { reader.await(0) { false } }
+
+    /** Lyssnar på alla inlästa ramar. */
+    fun listen(cb: (Frame) -> Unit) { reader.onFrame = cb }
 
     /** Batteri i procent, eller null om högtalaren inte svarar. */
     fun battery(): Int? {

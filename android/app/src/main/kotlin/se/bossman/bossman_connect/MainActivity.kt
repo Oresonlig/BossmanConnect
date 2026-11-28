@@ -35,6 +35,40 @@ class MainActivity : FlutterActivity() {
     private val io = Executors.newSingleThreadExecutor()
     private var session: BoseSession? = null
     private var sessionAddress: String? = null
+
+    /**
+     * Högtalaren skickar låtbyten m.m. själv, men de lästes förr bara vid nästa anrop (batteri var 60:e s).
+     * Var 3:e s läses det som väntar (bara läsning, inga kommandon). Hoppar över om förra läsningen inte körts.
+     */
+    private val pumpQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var pumping = false
+    private val pumpTick = object : Runnable {
+        override fun run() {
+            if (session == null) { pumping = false; return }
+            if (!pumpQueued.getAndSet(true)) {
+                try {
+                    io.execute {
+                        try {
+                            session?.pump()
+                        } catch (e: Exception) {
+                            closeAfterError(e)
+                        } finally {
+                            pumpQueued.set(false)
+                        }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    pumping = false; return // appen stängs
+                }
+            }
+            mainHandler.postDelayed(this, 3000)
+        }
+    }
+
+    private fun startPumping() {
+        mainHandler.post {
+            if (!pumping) { pumping = true; mainHandler.postDelayed(pumpTick, 3000) }
+        }
+    }
     private var batteryReceiver: BroadcastReceiver? = null
     private var audioReceiver: BroadcastReceiver? = null
 
@@ -50,6 +84,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(pumpTick)
         batteryReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
         audioReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
         a2dp?.let { p -> try { adapter()?.closeProfileProxy(BluetoothProfile.A2DP, p) } catch (_: Exception) {} }
@@ -292,6 +327,15 @@ class MainActivity : FlutterActivity() {
                 mapOf("bose" to false, "battery" to androidBattery(device), "connected" to androidConnected(device))
             } else {
                 session = s
+                val nowPlaying = NowPlaying()
+                s.listen { f ->
+                    nowPlaying.feed(f)?.let { (title, artist, album) ->
+                        mainHandler.post {
+                            channel.invokeMethod("nowPlaying", mapOf("title" to title, "artist" to artist, "album" to album))
+                        }
+                    }
+                }
+                startPumping()
                 sessionAddress = address
                 try {
                     clearOnConnect(s)

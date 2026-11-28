@@ -111,6 +111,7 @@ class _HomePageState extends State<HomePage> {
   String? _selected;
   String? _partner;
   bool _aborting = false;
+  String? _nowPlaying; // "titel · artist" från högtalaren (05 06), null = inget känt
   Connection? _conn;
   String? _busy; // 'connect' | 'party' | 'unlink' | 'send'
   bool _showDetails = false;
@@ -140,6 +141,11 @@ class _HomePageState extends State<HomePage> {
           _onAudio(Map<String, Object?>.from(call.arguments as Map));
         case 'disconnected':
           _onDisconnected();
+        case 'nowPlaying':
+          final m = Map<String, Object?>.from(call.arguments as Map);
+          final title = (m['title'] as String?) ?? '';
+          final artist = (m['artist'] as String?) ?? '';
+          if (mounted) setState(() => _nowPlaying = artist.isEmpty ? title : '$title · $artist');
       }
     });
     _init();
@@ -292,7 +298,12 @@ class _HomePageState extends State<HomePage> {
   void _onDisconnected() {
     _batteryPoll?.cancel();
     final address = _conn?.address;
-    if (mounted) setState(() => _conn = null);
+    if (mounted) {
+      setState(() {
+        _conn = null;
+        _nowPlaying = null;
+      });
+    }
     _addLog('Disconnected from the speaker.');
     // Högtalaren kan kasta ut kontrollkanalen (fälttest 2026-11-27: "Broken pipe" efter misslyckad party).
     // Anslut igen automatiskt, högst två gånger i rad tills användaren själv trycker CONNECT.
@@ -348,6 +359,7 @@ class _HomePageState extends State<HomePage> {
     setState(() {
       _busy = 'connect';
       _conn = null;
+      _nowPlaying = null;
     });
     try {
       final raw = await _bose.invokeMapMethod<String, Object?>('connect', {'address': address}) ?? {};
@@ -688,6 +700,21 @@ class _HomePageState extends State<HomePage> {
                             (c.charging ? ' · charging' : ''),
                         style: const TextStyle(color: _muted, fontSize: 13),
                       ),
+                      if (c.bose && _nowPlaying != null) ...[
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            const Icon(Icons.music_note_rounded, size: 14, color: _muted),
+                            const SizedBox(width: 4),
+                            Expanded(
+                              child: Text(_nowPlaying!,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: Colors.white70, fontSize: 13)),
+                            ),
+                          ],
+                        ),
+                      ],
                       const SizedBox(height: 6),
                       // Två skilda anslutningar: appens kontrollkanal och telefonens ljud (A2DP).
                       Wrap(
