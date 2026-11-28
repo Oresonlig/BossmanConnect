@@ -112,6 +112,7 @@ class _HomePageState extends State<HomePage> {
   String? _partner;
   bool _aborting = false;
   String? _nowPlaying; // "titel · artist" från högtalaren (05 06), null = inget känt
+  int? _volume; // högtalarens volym i % (05 05), null = inget känt
   Connection? _conn;
   String? _busy; // 'connect' | 'party' | 'unlink' | 'send'
   bool _showDetails = false;
@@ -141,6 +142,8 @@ class _HomePageState extends State<HomePage> {
           _onAudio(Map<String, Object?>.from(call.arguments as Map));
         case 'disconnected':
           _onDisconnected();
+        case 'volume':
+          if (mounted) setState(() => _volume = call.arguments as int);
         case 'nowPlaying':
           final m = Map<String, Object?>.from(call.arguments as Map);
           final title = (m['title'] as String?) ?? '';
@@ -302,6 +305,7 @@ class _HomePageState extends State<HomePage> {
       setState(() {
         _conn = null;
         _nowPlaying = null;
+        _volume = null;
       });
     }
     _addLog('Disconnected from the speaker.');
@@ -360,6 +364,7 @@ class _HomePageState extends State<HomePage> {
       _busy = 'connect';
       _conn = null;
       _nowPlaying = null;
+      _volume = null;
     });
     try {
       final raw = await _bose.invokeMapMethod<String, Object?>('connect', {'address': address}) ?? {};
@@ -700,18 +705,27 @@ class _HomePageState extends State<HomePage> {
                             (c.charging ? ' · charging' : ''),
                         style: const TextStyle(color: _muted, fontSize: 13),
                       ),
-                      if (c.bose && _nowPlaying != null) ...[
+                      if (c.bose && (_nowPlaying != null || _volume != null)) ...[
                         const SizedBox(height: 4),
                         Row(
                           children: [
-                            const Icon(Icons.music_note_rounded, size: 14, color: _muted),
-                            const SizedBox(width: 4),
-                            Expanded(
-                              child: Text(_nowPlaying!,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(color: Colors.white70, fontSize: 13)),
-                            ),
+                            if (_nowPlaying != null) ...[
+                              const Icon(Icons.music_note_rounded, size: 14, color: _muted),
+                              const SizedBox(width: 4),
+                              Expanded(
+                                child: Text(_nowPlaying!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(color: Colors.white70, fontSize: 13)),
+                              ),
+                            ] else
+                              const Spacer(),
+                            if (_volume != null) ...[
+                              const SizedBox(width: 8),
+                              const Icon(Icons.volume_up_rounded, size: 14, color: _muted),
+                              const SizedBox(width: 2),
+                              Text('$_volume%', style: const TextStyle(color: _muted, fontSize: 13)),
+                            ],
                           ],
                         ),
                       ],

@@ -329,6 +329,12 @@ class MainActivity : FlutterActivity() {
                 session = s
                 val nowPlaying = NowPlaying()
                 s.listen { f ->
+                    // 05 05 03 02 <max> <nivå> = volym (bekräftat 2026-11-28 med högtalarens knappar: max 0x64).
+                    if (f.block == 0x05 && f.func == 0x05 && f.op == BoseProtocol.OP_STATUS && f.payload.size >= 2) {
+                        val max = f.payload[0].toInt() and 0xFF
+                        val level = f.payload[1].toInt() and 0xFF
+                        if (max > 0) mainHandler.post { channel.invokeMethod("volume", level * 100 / max) }
+                    }
                     nowPlaying.feed(f)?.let { (title, artist, album) ->
                         mainHandler.post {
                             channel.invokeMethod("nowPlaying", mapOf("title" to title, "artist" to artist, "album" to album))
