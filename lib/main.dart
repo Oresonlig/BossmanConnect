@@ -77,6 +77,20 @@ class Connection {
   int battery;
   bool? audio; // telefonens ljud (A2DP) går till högtalaren; null = okänt
   List<Partner> partners;
+
+  /// Laddar = procenten har stigit sedan förra avläsningen (Niklas 2026-11-28). Högtalaren skickar ingen
+  /// känd laddningsflagga (02 02 ger bara procent), så det härleds ur trenden: stiger → laddar, sjunker → inte.
+  bool charging = false;
+
+  /// Ny avläsning; true om laddningsläget ändrades.
+  bool setBattery(int level) {
+    if (level < 0) return false;
+    final was = charging;
+    if (battery >= 0 && level > battery) charging = true;
+    if (battery >= 0 && level < battery) charging = false;
+    battery = level;
+    return charging != was;
+  }
 }
 
 class HomePage extends StatefulWidget {
@@ -370,7 +384,11 @@ class _HomePageState extends State<HomePage> {
     if (c == null || !c.bose || _busy != null) return;
     try {
       final level = await _bose.invokeMethod<int>('battery') ?? -1;
-      if (mounted && level >= 0) setState(() => c.battery = level);
+      if (mounted && level >= 0) {
+        setState(() {
+          if (c.setBattery(level)) _addLog(c.charging ? 'Charging ($level%)' : 'Not charging ($level%)');
+        });
+      }
     } on PlatformException {
       // 'disconnected' kommer separat.
     }
@@ -385,7 +403,7 @@ class _HomePageState extends State<HomePage> {
       if (mounted) {
         setState(() {
           c.partners = fresh.partners;
-          if (fresh.battery >= 0) c.battery = fresh.battery;
+          c.setBattery(fresh.battery);
         });
       }
     } on PlatformException catch (e) {
@@ -656,7 +674,7 @@ class _HomePageState extends State<HomePage> {
           if (c != null && c.address == _selected)
             Row(
               children: [
-                _BatteryRing(level: c.battery),
+                _BatteryRing(level: c.battery, charging: c.charging),
                 const SizedBox(width: 16),
                 Expanded(
                   child: Column(
@@ -666,7 +684,8 @@ class _HomePageState extends State<HomePage> {
                           style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: Colors.white)),
                       const SizedBox(height: 4),
                       Text(
-                        c.bose ? 'Bose · firmware ${c.firmware ?? '?'}' : 'Battery only · no party mode',
+                        (c.bose ? 'Bose · firmware ${c.firmware ?? '?'}' : 'Battery only · no party mode') +
+                            (c.charging ? ' · charging' : ''),
                         style: const TextStyle(color: _muted, fontSize: 13),
                       ),
                       const SizedBox(height: 6),
@@ -934,8 +953,9 @@ Color _batteryColor(int level) => level < 0
             : _ok;
 
 class _BatteryRing extends StatelessWidget {
-  const _BatteryRing({required this.level});
+  const _BatteryRing({required this.level, this.charging = false});
   final int level;
+  final bool charging;
 
   @override
   Widget build(BuildContext context) {
@@ -960,7 +980,7 @@ class _BatteryRing extends StatelessWidget {
             children: [
               Text(level < 0 ? '–' : '$level%',
                   style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Colors.white)),
-              Icon(Icons.battery_std_rounded, size: 12, color: color),
+              Icon(charging ? Icons.bolt_rounded : Icons.battery_std_rounded, size: charging ? 14 : 12, color: color),
             ],
           ),
         ],
