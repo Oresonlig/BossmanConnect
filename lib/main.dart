@@ -161,10 +161,25 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _installUpdate() async {
-    final info = _update;
-    if (info == null || _installing) return;
+    if (_update == null || _installing) return;
     setState(() => _installing = true);
     try {
+      // Kolla version.json igen precis före nedladdningen: APK-adressen pekar alltid på senaste bygget,
+      // så ett gammalt kollresultat (t.ex. build 13 när 14 redan ligger ute) gav fel kontrollsumma.
+      final UpdateInfo? info;
+      try {
+        info = await _updater.check();
+      } on UpdateCheckFailed {
+        if (mounted) setState(() => _updateStatus = 'Could not check for updates – try again.');
+        return;
+      }
+      if (!mounted) return;
+      setState(() {
+        _update = info;
+        _updateCheckedAt = DateTime.now();
+        _updateStatus = null;
+      });
+      if (info == null) return;
       await for (final s in _updater.install(info)) {
         if (mounted) setState(() => _updateStatus = s);
       }
@@ -888,12 +903,18 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
           ),
-          if (info != null)
+          if (info != null) ...[
+            // Niklas 2026-11-28: kolla om utan att behöva starta om appen.
+            IconButton(
+              tooltip: 'Check again',
+              onPressed: _installing || _checkingUpdate ? null : _checkUpdate,
+              icon: const Icon(Icons.refresh_rounded),
+            ),
             FilledButton(
               onPressed: _installing ? null : _installUpdate,
               child: const Text('UPDATE'),
-            )
-          else
+            ),
+          ] else
             TextButton(
               onPressed: _checkingUpdate ? null : _checkUpdate,
               child: const Text('CHECK FOR UPDATES'),
