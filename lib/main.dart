@@ -700,10 +700,25 @@ class _HomePageState extends State<HomePage> {
                       Text(sp?.name ?? c.address,
                           style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: Colors.white)),
                       const SizedBox(height: 4),
-                      Text(
-                        (c.bose ? 'Bose · firmware ${c.firmware ?? '?'}' : 'Battery only · no party mode') +
-                            (c.charging ? ' · charging' : ''),
-                        style: const TextStyle(color: _muted, fontSize: 13),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              c.bose ? 'Bose · firmware ${c.firmware ?? '?'}' : 'Battery only · no party mode',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: _muted, fontSize: 13),
+                            ),
+                          ),
+                          if (c.charging) ...[
+                            const Text(' · ', style: TextStyle(color: _muted, fontSize: 13)),
+                            _Pulse(
+                              child: Text('charging',
+                                  style: TextStyle(
+                                      color: _batteryColor(c.battery), fontSize: 13, fontWeight: FontWeight.w700)),
+                            ),
+                          ],
+                        ],
                       ),
                       if (c.bose && (_nowPlaying != null || _volume != null)) ...[
                         const SizedBox(height: 4),
@@ -1009,11 +1024,20 @@ class _BatteryRing extends StatelessWidget {
         children: [
           SizedBox.expand(
             child: CircularProgressIndicator(
-              value: level < 0 ? 0 : level / 100,
+              value: 1,
               strokeWidth: 7,
-              strokeCap: StrokeCap.round,
-              backgroundColor: Colors.white.withValues(alpha: 0.08),
-              color: color,
+              color: Colors.white.withValues(alpha: 0.08),
+            ),
+          ),
+          SizedBox.expand(
+            child: _Pulse(
+              enabled: charging,
+              child: CircularProgressIndicator(
+                value: level < 0 ? 0 : level / 100,
+                strokeWidth: 7,
+                strokeCap: StrokeCap.round,
+                color: color,
+              ),
             ),
           ),
           Column(
@@ -1021,13 +1045,64 @@ class _BatteryRing extends StatelessWidget {
             children: [
               Text(level < 0 ? '–' : '$level%',
                   style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Colors.white)),
-              Icon(charging ? Icons.bolt_rounded : Icons.battery_std_rounded, size: charging ? 14 : 12, color: color),
+              _Pulse(
+                enabled: charging,
+                child: Icon(charging ? Icons.bolt_rounded : Icons.battery_std_rounded,
+                    size: charging ? 14 : 12, color: color),
+              ),
             ],
           ),
         ],
       ),
     );
   }
+}
+
+/// Lugn, tydlig pulsering (opacitet 1 → 0.35 → 1, ca 2.8 s per varv) för laddningsläget.
+class _Pulse extends StatefulWidget {
+  const _Pulse({required this.child, this.enabled = true});
+  final Widget child;
+  final bool enabled;
+
+  @override
+  State<_Pulse> createState() => _PulseState();
+}
+
+class _PulseState extends State<_Pulse> with SingleTickerProviderStateMixin {
+  late final AnimationController _ctl =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 1400));
+  late final Animation<double> _opacity =
+      Tween(begin: 1.0, end: 0.35).animate(CurvedAnimation(parent: _ctl, curve: Curves.easeInOut));
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(_Pulse old) {
+    super.didUpdateWidget(old);
+    if (old.enabled != widget.enabled) _sync();
+  }
+
+  void _sync() {
+    if (widget.enabled) {
+      _ctl.repeat(reverse: true);
+    } else {
+      _ctl.stop();
+      _ctl.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FadeTransition(opacity: _opacity, child: widget.child);
 }
 
 class _BatteryChip extends StatelessWidget {
