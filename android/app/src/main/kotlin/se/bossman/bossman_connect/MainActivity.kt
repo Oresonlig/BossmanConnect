@@ -149,6 +149,7 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 "unlink" -> onSession(result) { s -> unlink(s, call.argument<String>("partner")) }
+                "swap" -> onSession(result) { s -> swap(s, call.argument<String>("partner")) }
                 "sendRaw" -> {
                     val cmds = try {
                         BoseProtocol.parseCommands(call.argument<String>("commands") ?: "")
@@ -327,21 +328,7 @@ class MainActivity : FlutterActivity() {
                 mapOf("bose" to false, "battery" to androidBattery(device), "connected" to androidConnected(device))
             } else {
                 session = s
-                val nowPlaying = NowPlaying()
-                s.listen { f ->
-                    // 05 05 03 02 <max> <nivå> = volym (bekräftat 2026-11-28 med högtalarens knappar: max 0x64).
-                    if (f.block == 0x05 && f.func == 0x05 && f.op == BoseProtocol.OP_STATUS && f.payload.size >= 2) {
-                        val max = f.payload[0].toInt() and 0xFF
-                        val level = f.payload[1].toInt() and 0xFF
-                        if (max > 0) mainHandler.post { channel.invokeMethod("volume", level * 100 / max) }
-                    }
-                    nowPlaying.feed(f)?.let { (title, artist, album) ->
-                        mainHandler.post {
-                            channel.invokeMethod("nowPlaying", mapOf("title" to title, "artist" to artist, "album" to album))
-                        }
-                    }
-                }
-                startPumping()
+                attach(s)
                 sessionAddress = address
                 try {
                     clearOnConnect(s)
@@ -355,6 +342,30 @@ class MainActivity : FlutterActivity() {
             }
             mainHandler.post { result.success(status + ("audio" to audioConnected(device))) }
         }
+    }
+
+    /** Lyssnar på det högtalaren skickar själv (volym, laddare, låtinfo) och börjar läsa var 3:e s. */
+    private fun attach(s: BoseSession) {
+        val nowPlaying = NowPlaying()
+        s.listen { f ->
+            // 05 05 03 02 <max> <nivå> = volym (bekräftat 2026-11-28 med högtalarens knappar: max 0x64).
+            if (f.block == 0x05 && f.func == 0x05 && f.op == BoseProtocol.OP_STATUS && f.payload.size >= 2) {
+                val max = f.payload[0].toInt() and 0xFF
+                val level = f.payload[1].toInt() and 0xFF
+                if (max > 0) mainHandler.post { channel.invokeMethod("volume", level * 100 / max) }
+            }
+            // 02 05 03 01 <00|01> = laddare ur/i (00 bekräftat 2026-11-29 när laddaren drogs ur).
+            if (f.block == 0x02 && f.func == 0x05 && f.op == BoseProtocol.OP_STATUS && f.payload.isNotEmpty()) {
+                val on = f.payload[0].toInt() != 0
+                mainHandler.post { channel.invokeMethod("charging", on) }
+            }
+            nowPlaying.feed(f)?.let { (title, artist, album) ->
+                mainHandler.post {
+                    channel.invokeMethod("nowPlaying", mapOf("title" to title, "artist" to artist, "album" to album))
+                }
+            }
+        }
+        startPumping()
     }
 
     /** Kör [work] på I/O-tråden mot den öppna sessionen. Tappad anslutning → "disconnected" till Flutter. */
@@ -481,6 +492,57 @@ class MainActivity : FlutterActivity() {
     private fun unlink(s: BoseSession, partnerAddress: String?): Boolean {
         val partner = parseAddress(partnerAddress) ?: return false.also { log("Pick a partner speaker first.") }
         return s.unlink(partner)
+    }
+
+    /**
+     * ROKAD (Niklas 2026-11-29: värden bars ut ur rummet, partnern skulle spela vidare). Partnern blir värd:
+     * 1) öppna partnerns kanal (når vi den inte ändras ingenting), 2) avsluta party och koppla bort telefonen
+     * från gamla värden, 3) byt session till partnern, kasta ut andra telefoner där, 4) vänta på att partnern
+     * själv tar telefonen (sågs 2026-11-29: inom 5 s). Ett kommando för att BE den ansluta telefonen är inte
+     * fångat än (br4). Returnerar ny status, eller null om inget ändrades.
+     */
+    @SuppressLint("MissingPermission")
+    private fun swap(s: BoseSession, partnerAddress: String?): Map<String, Any?>? {
+        val partner = parseAddress(partnerAddress) ?: return null.also { log("Pick a partner speaker first.") }
+        val phone = s.phone()?.also { prefs.edit().putString("phone", it.toAddress()).apply() }
+            ?: parseAddress(prefs.getString("phone", null))
+            ?: return null.also { log("Speaker is busy and the phone address isn't known yet – try again in a minute.") }
+        val device = (try { adapter()?.getRemoteDevice(partner.toAddress()) } catch (_: Exception) { null })
+            ?: return null.also { log("The partner speaker isn't paired with this phone.") }
+        log("Swap: reaching the partner speaker …")
+        val p = BoseSession.open(device, ::log)
+            ?: return null.also { log("Couldn't reach the partner – nothing changed.") }
+        log("Swap: ending the party and releasing your phone from the old host …")
+        try {
+            s.unlink(partner)
+            s.disconnectDevice(phone)
+        } catch (e: Exception) {
+            log("Old host stopped answering (${e.message ?: e.javaClass.simpleName}) – continuing.")
+        }
+        s.listen { }
+        s.close()
+        session = p
+        sessionAddress = partner.toAddress()
+        attach(p)
+        return try {
+            makeRoom(p, "the new host", listOf(phone), keepSpeakers = true)
+            log("Waiting for the new host to take your phone …")
+            val step = p.awaitDeviceStep(phone, 0x07, 20000)
+            log(
+                when {
+                    step == null -> "The new host didn't connect your phone – tap OPEN BLUETOOTH and connect it there."
+                    step >= 0x07 -> "Your phone is connected to the new host."
+                    else -> "The new host is still connecting your phone (step $step)."
+                }
+            )
+            statusOf(p) + ("audio" to audioConnected(device))
+        } catch (e: NoAnswer) {
+            log(e.message ?: "no answer")
+            mapOf(
+                "bose" to true, "firmware" to p.firmware, "battery" to -1,
+                "partners" to emptyList<Any>(), "audio" to audioConnected(device),
+            )
+        }
     }
 
     companion object {

@@ -27,6 +27,7 @@ internal fun parseAddress(s: String?): ByteArray? {
  * Observerat:
  *   00 01  firmware            → 00 01 03 05 "1.0.4"
  *   02 02  batteri             → 02 02 03 01 <procent>   (0x50 = 80 %, stämde med HFP-nivån)
+ *   02 05  laddare             → 02 05 03 01 00 kom spontant när laddaren drogs ur (2026-11-29); 01 = laddar (antaget)
  *   05 01  ljudkälla           → 05 01 03 09 00 02 01 <telefon>   (ERROR 05 01 04 01 06 en stund efter länk)
  *   04 04  parade enheter      → 04 04 03 <n> <bitmask anslutna> <adr>…
  *   04 05  info om en enhet    → 04 05 03 <n> <adr> <3 byte> <namn>
@@ -85,6 +86,9 @@ internal class FrameReader(private val input: InputStream, private val log: (Str
     /** Får varje inläst ram (t.ex. låtinfo som högtalaren skickar på eget initiativ). */
     var onFrame: ((Frame) -> Unit)? = null
 
+    /** Senaste anslutningssteg per enhet (04 01 06 07 <adr> <steg>), även om ramen lästes av ett annat anrop. */
+    val deviceSteps = mutableMapOf<String, Int>()
+
     /** Väntar på en ram som matchar [match]; loggar allt som kommer. null vid timeout. */
     fun await(millis: Long, match: (Frame) -> Boolean): Frame? {
         val end = System.currentTimeMillis() + millis
@@ -92,6 +96,9 @@ internal class FrameReader(private val input: InputStream, private val log: (Str
             while (true) {
                 val f = next() ?: break
                 log("← $f")
+                if (f.block == 0x04 && f.func == 0x01 && f.op == BoseProtocol.OP_PROCESSING && f.payload.size >= 7) {
+                    deviceSteps[f.payload.copyOfRange(0, 6).toAddress()] = f.payload[6].toInt() and 0xFF
+                }
                 try { onFrame?.invoke(f) } catch (_: Exception) {}
                 if (match(f)) return f
             }
@@ -289,6 +296,19 @@ class BoseSession internal constructor(
         }
         reader.await(1000) { false }
         return true
+    }
+
+    /**
+     * Väntar på att högtalaren SJÄLV ansluter [device]: 04 01 06 07 <adr> <steg>, där steg 01 → 05 → 07
+     * (07 = klart). Fälttest 2026-11-29: när värden försvann tog Lantern telefonen inom 5 s.
+     * Returnerar senaste steget som kom, null = inget alls.
+     */
+    fun awaitDeviceStep(device: ByteArray, step: Int, millis: Long): Int? {
+        val key = device.toAddress()
+        if ((reader.deviceSteps[key] ?: -1) < step) {
+            reader.await(millis) { (reader.deviceSteps[key] ?: -1) >= step }
+        }
+        return reader.deviceSteps[key]
     }
 
     fun sendRaw(cmd: ByteArray) {

@@ -78,8 +78,8 @@ class Connection {
   bool? audio; // telefonens ljud (A2DP) går till högtalaren; null = okänt
   List<Partner> partners;
 
-  /// Laddar = procenten har stigit sedan förra avläsningen (Niklas 2026-11-28). Högtalaren skickar ingen
-  /// känd laddningsflagga (02 02 ger bara procent), så det härleds ur trenden: stiger → laddar, sjunker → inte.
+  /// Laddar: högtalarens laddarflagga (02 05, kommer själv när laddaren dras ur/sätts i, 2026-11-29) sätter
+  /// läget direkt. Reserv: procenten stiger → laddar, sjunker → inte (Niklas 2026-11-28).
   bool charging = false;
 
   /// Ny avläsning; true om laddningsläget ändrades.
@@ -114,7 +114,7 @@ class _HomePageState extends State<HomePage> {
   String? _nowPlaying; // "titel · artist" från högtalaren (05 06), null = inget känt
   int? _volume; // högtalarens volym i % (05 05), null = inget känt
   Connection? _conn;
-  String? _busy; // 'connect' | 'party' | 'unlink' | 'send'
+  String? _busy; // 'connect' | 'party' | 'unlink' | 'swap' | 'send'
   bool _showDetails = false;
   Timer? _batteryPoll;
   int _autoReconnects = 0; // automatiska återanslutningar i rad (nollas när användaren trycker CONNECT)
@@ -144,6 +144,13 @@ class _HomePageState extends State<HomePage> {
           _onDisconnected();
         case 'volume':
           if (mounted) setState(() => _volume = call.arguments as int);
+        case 'charging':
+          final plugged = call.arguments as bool;
+          final conn = _conn;
+          if (conn != null && conn.charging != plugged && mounted) {
+            setState(() => conn.charging = plugged);
+            _addLog(plugged ? 'Charger connected' : 'Charger disconnected');
+          }
         case 'nowPlaying':
           final m = Map<String, Object?>.from(call.arguments as Map);
           final title = (m['title'] as String?) ?? '';
@@ -459,6 +466,41 @@ class _HomePageState extends State<HomePage> {
           _aborting = false;
         });
       }
+    }
+  }
+
+  /// SWAP (rokad, Niklas 2026-11-29): partnern blir värd och spelar vidare, gamla värden släpps.
+  Future<void> _swap() async {
+    final c = _conn;
+    final partner = _partner;
+    if (c == null || partner == null || _busy != null) return;
+    final oldHost = c.address;
+    setState(() => _busy = 'swap');
+    _batteryPoll?.cancel();
+    try {
+      final raw = await _bose.invokeMapMethod<String, Object?>('swap', {'partner': partner});
+      if (raw == null) {
+        _addLog('Swap failed ✘ – nothing changed.');
+        if (_conn != null) _batteryPoll = Timer.periodic(const Duration(seconds: 60), (_) => _pollBattery());
+        return;
+      }
+      final nc = _parseConnection(partner, raw);
+      await _bose.invokeMethod('saveSettings', {'primary': partner, 'partner': oldHost});
+      if (!mounted) return;
+      setState(() {
+        _selected = partner;
+        _partner = oldHost;
+        _conn = nc;
+        _nowPlaying = null;
+        _volume = null;
+        _pickPartner(nc);
+      });
+      _addLog('Swap ✔ – ${_selectedSpeaker?.name ?? partner} is now the host.');
+      _batteryPoll = Timer.periodic(const Duration(seconds: 60), (_) => _pollBattery());
+    } on PlatformException catch (e) {
+      _addLog(e.message ?? e.code);
+    } finally {
+      if (mounted) setState(() => _busy = null);
     }
   }
 
@@ -817,6 +859,7 @@ class _HomePageState extends State<HomePage> {
     }
     final partying = _busy == 'party';
     final unlinking = _busy == 'unlink';
+    final swapping = _busy == 'swap';
     return _panel(
       title: 'PARTY MODE',
       trailing: _StatusPill(
@@ -860,13 +903,28 @@ class _HomePageState extends State<HomePage> {
               label: Text(_aborting ? 'ABORTING …' : 'ABORT', style: const TextStyle(letterSpacing: 1.2)),
             )
           else
-            TextButton.icon(
-              style: TextButton.styleFrom(foregroundColor: _muted),
-              onPressed: _partner == null || _busy != null ? null : () => _partyAction('unlink'),
-              icon: unlinking
-                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.call_split_rounded, size: 18),
-              label: Text(unlinking ? 'UNLINKING …' : 'UNLINK', style: const TextStyle(letterSpacing: 1.2)),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                TextButton.icon(
+                  style: TextButton.styleFrom(foregroundColor: _muted),
+                  onPressed: _partner == null || _busy != null ? null : () => _partyAction('unlink'),
+                  icon: unlinking
+                      ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.call_split_rounded, size: 18),
+                  label: Text(unlinking ? 'UNLINKING …' : 'UNLINK', style: const TextStyle(letterSpacing: 1.2)),
+                ),
+                // Rokad: bara när partnern är länkad (då spelar den redan samma musik).
+                if (linkedPartner != null && linkedPartner.address == _partner)
+                  TextButton.icon(
+                    style: TextButton.styleFrom(foregroundColor: _muted),
+                    onPressed: _busy != null ? null : _swap,
+                    icon: swapping
+                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.swap_horiz_rounded, size: 18),
+                    label: Text(swapping ? 'SWAPPING …' : 'SWAP HOST', style: const TextStyle(letterSpacing: 1.2)),
+                  ),
+              ],
             ),
         ],
       ),
