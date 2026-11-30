@@ -116,6 +116,7 @@ class _HomePageState extends State<HomePage> {
   Connection? _conn;
   String? _busy; // 'connect' | 'party' | 'unlink' | 'swap' | 'send'
   bool _showDetails = false;
+  bool _voicePrompts = false; // Niklas 2026-11-28: standard AV (party-länken slår annars på dem)
   Timer? _batteryPoll;
   int _autoReconnects = 0; // automatiska återanslutningar i rad (nollas när användaren trycker CONNECT)
 
@@ -228,6 +229,7 @@ class _HomePageState extends State<HomePage> {
     _commands.text = settings['commands'] ?? '';
     _selected = settings['primary'];
     _partner = settings['partner'];
+    _voicePrompts = settings['voicePrompts'] == '1';
 
     final granted = await _bose.invokeMethod<bool>('requestPermission') ?? false;
     if (!granted) {
@@ -511,6 +513,16 @@ class _HomePageState extends State<HomePage> {
     _addLog('Aborting …');
     try {
       await _bose.invokeMethod('abort');
+    } on PlatformException catch (e) {
+      _addLog(e.message ?? e.code);
+    }
+  }
+
+  Future<void> _setVoicePrompts(bool on) async {
+    setState(() => _voicePrompts = on);
+    try {
+      final ok = await _bose.invokeMethod<bool>('setVoicePrompts', {'on': on});
+      if (ok == false) _addLog("Couldn't change voice prompts on the speaker – saved for next connect.");
     } on PlatformException catch (e) {
       _addLog(e.message ?? e.code);
     }
@@ -926,6 +938,18 @@ class _HomePageState extends State<HomePage> {
                   ),
               ],
             ),
+          // Party-länken slår själv på högtalarens röstmeddelanden; appen stänger av dem igen om detta är av.
+          Row(
+            children: [
+              const Icon(Icons.record_voice_over_rounded, size: 18, color: _muted),
+              const SizedBox(width: 8),
+              const Expanded(child: Text('Voice prompts', style: TextStyle(color: _muted, fontSize: 13))),
+              Switch(
+                value: _voicePrompts,
+                onChanged: _busy != null ? null : _setVoicePrompts,
+              ),
+            ],
+          ),
         ],
       ),
     );

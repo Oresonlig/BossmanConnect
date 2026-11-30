@@ -34,6 +34,7 @@ internal fun parseAddress(s: String?): ByteArray? {
  *   04 01  party link          → 04 01 05 0D 90 <partner> <telefon>; klar när 04 01 06 07 <partner> 01 kommer
  *   04 02  unlink/koppla bort  → 04 02 05 06 <adr>   (partner eller annan ansluten enhet)
  *   05 06  låtinfo             → 05 06 03 <n> <00 titel | 01 artist | 02 album?> <text>
+ *   01 03  voice prompts       → 01 03 03 05 <b> 00 04 CF DE (b & 0x20 = på); sätts med 01 03 02 01 <b>
  */
 object BoseProtocol {
     val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
@@ -309,6 +310,30 @@ class BoseSession internal constructor(
             reader.await(millis) { (reader.deviceSteps[key] ?: -1) >= step }
         }
         return reader.deviceSteps[key]
+    }
+
+    /**
+     * Voice prompts (br4 2026-11-30): läsning 01 03 03 05 <b> 00 04 CF DE, där b & 0x20 = på och 0x80 = ej
+     * party. Bose Connect satte med 01 03 02 01 <b> (21 = på, 01 = av), utan 0x80. Party-länken slår själv
+     * PÅ 0x20 (81 → 21) trots att prompts var avstängda. null = inget svar.
+     */
+    fun voicePrompts(): Int? {
+        send(0x01, 0x03, BoseProtocol.OP_GET, 0x00)
+        val f = reader.await(2500) { it.isReply(0x01, 0x03) } ?: return null
+        if (f.op != BoseProtocol.OP_STATUS || f.payload.isEmpty()) return null
+        return f.payload[0].toInt() and 0xFF
+    }
+
+    /**
+     * Sätter voice prompts på/av och behåller övriga bitar (troligen språk) ur [current] = senaste läsning.
+     * true = högtalaren bekräftade.
+     */
+    fun setVoicePrompts(on: Boolean, current: Int): Boolean {
+        val b = (current and 0x1F) or (if (on) 0x20 else 0)
+        send(0x01, 0x03, 0x02, 0x01, b)
+        val f = reader.await(2500) { it.isReply(0x01, 0x03) } ?: return false.also { log("No answer to the voice prompt setting.") }
+        if (f.op == BoseProtocol.OP_ERROR || f.payload.isEmpty()) return false.also { log("Speaker refused the voice prompt setting.") }
+        return (f.payload[0].toInt() and 0x20 != 0) == on
     }
 
     fun sendRaw(cmd: ByteArray) {

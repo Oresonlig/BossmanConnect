@@ -72,7 +72,7 @@ class MainActivity : FlutterActivity() {
     private var batteryReceiver: BroadcastReceiver? = null
     private var audioReceiver: BroadcastReceiver? = null
 
-    /** A2DP-proxyn: LÄSER om telefonens ljud går till en enhet (publikt API). Ansluta ljud kan en app inte. */
+    /** A2DP-proxyn: LÄSER om telefonens ljud går till en enhet (publikt API). Ansluta prövas via dolt API (tryConnectAudio). */
     private var a2dp: BluetoothProfile? = null
 
     /** ABORT under pågående PARTY (Niklas 2026-11-28: dottern tryckte PARTY mot fel enhet och det gick inte att stoppa). */
@@ -126,8 +126,19 @@ class MainActivity : FlutterActivity() {
                         "primary" to prefs.getString("primary", null),
                         "partner" to prefs.getString("partner", null),
                         "commands" to prefs.getString("commands", ""),
+                        "voicePrompts" to if (prefs.getBoolean("voicePrompts", false)) "1" else "0",
                     )
                 )
+                // Sparas alltid; skickas direkt till högtalaren om en session är öppen.
+                "setVoicePrompts" -> {
+                    val on = call.argument<Boolean>("on") ?: false
+                    prefs.edit().putBoolean("voicePrompts", on).apply()
+                    io.execute {
+                        val s = session
+                        val ok = s?.let { applyVoicePrompts(it) }
+                        mainHandler.post { result.success(ok) }
+                    }
+                }
                 "saveSettings" -> {
                     val e = prefs.edit()
                     for (key in listOf("primary", "partner", "commands")) {
@@ -322,6 +333,7 @@ class MainActivity : FlutterActivity() {
         }
         io.execute {
             session?.close(); session = null; sessionAddress = null
+            if (audioConnected(device) != true) tryConnectAudio(device)
             val s = BoseSession.open(device, ::log)
             val status: Map<String, Any?> = if (s == null) {
                 // Ingen Bose-kanal (t.ex. Jabra): bara Androids batterinivå.
@@ -332,6 +344,7 @@ class MainActivity : FlutterActivity() {
                 sessionAddress = address
                 try {
                     clearOnConnect(s)
+                    applyVoicePrompts(s)
                     statusOf(s)
                 } catch (e: NoAnswer) {
                     log(e.message ?: "no answer")
@@ -425,7 +438,47 @@ class MainActivity : FlutterActivity() {
         val partnerLinked = paired?.any { it.connected && it.address.contentEquals(partner) } == true
         if (!partnerLinked) clearPartner(partner, phone)
         if (abortParty) return aborted()
-        return s.party(partner, phone) { abortParty }
+        val ok = s.party(partner, phone) { abortParty }
+        // Länken slår själv på voice prompts (br4: 81 → 21) — stäng av igen om användaren vill ha tyst.
+        if (ok) {
+            try {
+                applyVoicePrompts(s)
+            } catch (e: Exception) {
+                log("Voice prompt check stopped: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+        return ok
+    }
+
+    /** Sätter högtalarens voice prompts enligt appens val (standard AV). Loggar bara när något ändras. */
+    private fun applyVoicePrompts(s: BoseSession): Boolean {
+        val want = prefs.getBoolean("voicePrompts", false)
+        val now = s.voicePrompts() ?: return false.also { log("Couldn't read the voice prompt setting.") }
+        if ((now and 0x20 != 0) == want) return true
+        log("Turning voice prompts ${if (want) "on" else "off"} …")
+        val ok = s.setVoicePrompts(want, now)
+        log(if (ok) "Voice prompts ${if (want) "on" else "off"}." else "Voice prompt setting didn't stick.")
+        return ok
+    }
+
+    /**
+     * Försök starta telefonens ljud (A2DP) mot högtalaren, som Bose Connect gör (br4: telefonen öppnar A2DP
+     * före Bose-kanalen). Dolt API (BluetoothA2dp.connect) — Android 13+ kräver troligen systembehörighet,
+     * så det kan nekas. Utfallet loggas; OPEN BLUETOOTH finns kvar som reserv.
+     */
+    private fun tryConnectAudio(device: BluetoothDevice) {
+        val proxy = a2dp ?: return log("Audio: Android's audio service isn't ready – skipping auto-connect.")
+        try {
+            val ok = proxy.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(proxy, device) as? Boolean
+            log(if (ok == true) "Audio: asked Android to connect the speaker's sound …" else "Audio: Android declined to connect the sound.")
+            // Bose Connect öppnade sin kanal ca 0,3 s efter ljudet; ge länken en stund att komma upp.
+            if (ok == true) Thread.sleep(1500)
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            val c = e.targetException
+            log("Audio: auto-connect not allowed (${c.javaClass.simpleName}: ${c.message ?: ""}).")
+        } catch (e: Exception) {
+            log("Audio: auto-connect not available (${e.javaClass.simpleName}).")
+        }
     }
 
     private fun aborted(): Boolean {
