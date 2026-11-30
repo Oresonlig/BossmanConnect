@@ -304,6 +304,9 @@ class BoseSession internal constructor(
      * (07 = klart). Fälttest 2026-11-29: när värden försvann tog Lantern telefonen inom 5 s.
      * Returnerar senaste steget som kom, null = inget alls.
      */
+    /** Senaste kända anslutningssteg för [device] (01/05/07), null = inget sett på den här kanalen. */
+    fun deviceStep(device: ByteArray): Int? = reader.deviceSteps[device.toAddress()]
+
     fun awaitDeviceStep(device: ByteArray, step: Int, millis: Long): Int? {
         val key = device.toAddress()
         if ((reader.deviceSteps[key] ?: -1) < step) {

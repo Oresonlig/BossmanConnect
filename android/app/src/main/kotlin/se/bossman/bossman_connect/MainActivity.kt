@@ -436,7 +436,15 @@ class MainActivity : FlutterActivity() {
         val paired = makeRoom(s, "the speaker", listOf(phone, partner))
         if (abortParty) return aborted()
         val partnerLinked = paired?.any { it.connected && it.address.contentEquals(partner) } == true
-        if (!partnerLinked) clearPartner(partner, phone)
+        if (!partnerLinked) clearPartner(partner)
+        if (abortParty) return aborted()
+        // Fälttest 2026-11-30: länk skickad medan värden ännu anslöt telefonens ljud (steg 05, 07 kom 2 s senare)
+        // → fel 0B. Vänta tills ljudet är klart.
+        val step = s.deviceStep(phone)
+        if (step != null && step < 0x07) {
+            log("Waiting for your phone's sound to finish connecting …")
+            s.awaitDeviceStep(phone, 0x07, 10000)
+        }
         if (abortParty) return aborted()
         val ok = s.party(partner, phone) { abortParty }
         // Länken slår själv på voice prompts (br4: 81 → 21) — stäng av igen om användaren vill ha tyst.
@@ -526,14 +534,16 @@ class MainActivity : FlutterActivity() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun clearPartner(partner: ByteArray, phone: ByteArray) {
+    private fun clearPartner(partner: ByteArray) {
         val primary = parseAddress(sessionAddress) ?: return
         val device = (try { adapter()?.getRemoteDevice(partner.toAddress()) } catch (_: Exception) { null }) ?: return
         log("Checking the partner speaker for other connections …")
         val p = BoseSession.open(device, ::log)
         if (p == null) { log("Couldn't reach the partner's control channel – linking anyway."); return }
         try {
-            makeRoom(p, "the partner", listOf(primary, phone))
+            // Även telefonen ut (fälttest 2026-11-30: telefonen satt kvar på Ninja som partner → fel 0B/0D och
+            // Ninja föll ur direkt efter länk). Partnern ska bara ha värden.
+            makeRoom(p, "the partner", listOf(primary))
         } catch (e: Exception) {
             log("Partner check stopped: ${e.message ?: e.javaClass.simpleName} – linking anyway.")
         } finally {
