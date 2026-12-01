@@ -226,6 +226,12 @@ class BoseSession internal constructor(
         return (f.payload[0].toInt() and 0xFF).takeIf { it in 0..100 }
     }
 
+    /**
+     * Ber om spelläge + position (GET 05 04). Väntar inte: svaret 05 04 03 03 … går till lyssnaren vid nästa
+     * läsning. EJ fälttestat som fristående GET (05 04 kom hittills via 05 02 05 00-svepet och spontant).
+     */
+    fun requestPosition() = send(0x05, 0x04, BoseProtocol.OP_GET, 0x00)
+
     /** Laddaren i (true) / ur (false), null = inget svar. Svaret går också till lyssnaren. */
     fun charger(): Boolean? {
         send(0x02, 0x05, BoseProtocol.OP_GET, 0x00)

@@ -100,9 +100,18 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// Kanal till Kotlin-koden i android/app/src/main/kotlin/.../MainActivity.kt
   static const _bose = MethodChannel('bossman/bose');
+
+  // Spelad tid (Niklas 2026-12-01). Högtalaren ger position men aldrig längd (05 04, bara vid ändring);
+  // med "Notification access" läses position + längd från spelarappen (MediaListener i MainActivity.kt).
+  int? _spkPos; // sekunder enligt högtalaren vid _spkPosAt
+  DateTime? _spkPosAt;
+  bool _spkPlaying = false;
+  Map<String, Object?>? _media; // position/duration i ms från spelarappen, null = okänt
+  bool _mediaAccess = false;
+  Timer? _clock;
 
   final _commands = TextEditingController();
   final _logScroll = ScrollController();
@@ -158,14 +167,132 @@ class _HomePageState extends State<HomePage> {
           final title = (m['title'] as String?) ?? '';
           final artist = (m['artist'] as String?) ?? '';
           // Tom titel = inget spelas (högtalarens "Not Provided").
-          if (mounted) setState(() => _nowPlaying = title.isEmpty ? null : (artist.isEmpty ? title : '$title · $artist'));
+          final text = title.isEmpty ? null : (artist.isEmpty ? title : '$title · $artist');
+          if (mounted) {
+            setState(() {
+              // Ny låt börjar från noll tills högtalaren svarat på positionsfrågan.
+              if (text != _nowPlaying) {
+                _spkPos = 0;
+                _spkPosAt = DateTime.now();
+              }
+              _nowPlaying = text;
+            });
+          }
+        case 'playState':
+          final m = Map<String, Object?>.from(call.arguments as Map);
+          if (mounted) {
+            setState(() {
+              _spkPos = m['position'] as int?;
+              _spkPosAt = DateTime.now();
+              _spkPlaying = m['state'] == 1;
+            });
+          }
       }
     });
+    WidgetsBinding.instance.addObserver(this);
+    _checkMediaAccess();
+    _clock = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
     _init();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Tillbaka från Androids inställningar: åtkomsten kan ha slagits på.
+    if (state == AppLifecycleState.resumed) _checkMediaAccess();
+  }
+
+  Future<void> _checkMediaAccess() async {
+    try {
+      final ok = await _bose.invokeMethod<bool>('mediaAccess') ?? false;
+      if (mounted && ok != _mediaAccess) setState(() => _mediaAccess = ok);
+    } on PlatformException {
+      // Utan svar visas bara spelad tid.
+    }
+  }
+
+  /// En gång i sekunden medan en Bose-högtalare är ansluten och något spelas.
+  Future<void> _tick() async {
+    final c = _conn;
+    if (c == null || !c.bose || _nowPlaying == null || !mounted) return;
+    if (_mediaAccess) {
+      try {
+        final raw = await _bose.invokeMethod<Map>('media');
+        if (mounted) setState(() => _media = raw == null ? null : Map<String, Object?>.from(raw));
+      } on PlatformException {
+        if (mounted) setState(() => _media = null);
+      }
+    } else if (_spkPlaying) {
+      setState(() {});
+    }
+  }
+
+  /// (spelat, längd) i sekunder; längd null = okänd. null = ingen position alls.
+  (int, int?)? _progress() {
+    final m = _media;
+    final dur = (m?['duration'] as int?) ?? 0;
+    if (m != null && dur > 0) {
+      final pos = ((m['position'] as int?) ?? 0) ~/ 1000;
+      return (pos.clamp(0, dur ~/ 1000).toInt(), dur ~/ 1000);
+    }
+    final p = _spkPos;
+    if (p == null) return null;
+    final at = _spkPosAt;
+    return (p + (_spkPlaying && at != null ? DateTime.now().difference(at).inSeconds : 0), null);
+  }
+
+  /// Anropas inuti setState när anslutningen byts eller tappas.
+  void _resetClock() {
+    _spkPos = null;
+    _spkPosAt = null;
+    _spkPlaying = false;
+    _media = null;
+  }
+
+  /// Tunn förloppslinje + "spelat / längd" och "−kvar". Utan längd: bara spelat + länk till åtkomsten.
+  List<Widget> _progressRow() {
+    final p = _progress();
+    if (p == null) return const [];
+    final (pos, dur) = p;
+    const small = TextStyle(color: _muted, fontSize: 12);
+    return [
+      const SizedBox(height: 6),
+      if (dur != null && dur > 0)
+        ClipRRect(
+          borderRadius: BorderRadius.circular(2),
+          child: LinearProgressIndicator(
+            value: pos / dur,
+            minHeight: 3,
+            backgroundColor: Colors.white12,
+            valueColor: const AlwaysStoppedAnimation(_teal),
+          ),
+        ),
+      const SizedBox(height: 3),
+      Row(
+        children: [
+          Text(dur != null ? '${_clockText(pos)} / ${_clockText(dur)}' : _clockText(pos), style: small),
+          const Spacer(),
+          if (dur != null)
+            Text('−${_clockText(dur - pos)}', style: small)
+          else if (!_mediaAccess)
+            GestureDetector(
+              onTap: () => _bose.invokeMethod('openMediaAccess'),
+              child: const Text('Show time left', style: TextStyle(color: _teal, fontSize: 12)),
+            ),
+        ],
+      ),
+    ];
+  }
+
+  static String _clockText(int s) {
+    final h = s ~/ 3600, m = (s % 3600) ~/ 60, sec = s % 60;
+    String two(int n) => n.toString().padLeft(2, '0');
+    return h > 0 ? '$h:${two(m)}:${two(sec)}' : '$m:${two(sec)}';
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _clock?.cancel();
     _batteryPoll?.cancel();
     _commands.dispose();
     _logScroll.dispose();
@@ -317,6 +444,7 @@ class _HomePageState extends State<HomePage> {
         _conn = null;
         _nowPlaying = null;
         _volume = null;
+        _resetClock();
       });
     }
     _addLog('Disconnected from the speaker.');
@@ -380,6 +508,7 @@ class _HomePageState extends State<HomePage> {
       _conn = null;
       _nowPlaying = null;
       _volume = null;
+      _resetClock();
     });
     try {
       final raw = await _bose.invokeMapMethod<String, Object?>('connect', {'address': address, 'auto': auto}) ?? {};
@@ -509,6 +638,7 @@ class _HomePageState extends State<HomePage> {
         _conn = nc;
         _nowPlaying = null;
         _volume = null;
+        _resetClock();
         _pickPartner(nc);
       });
       _addLog('Swap ✔ – ${_selectedSpeaker?.name ?? partner} is now the host.');
@@ -832,6 +962,7 @@ class _HomePageState extends State<HomePage> {
                             ],
                           ],
                         ),
+                        if (_nowPlaying != null) ..._progressRow(),
                       ],
                       const SizedBox(height: 6),
                       // Två skilda anslutningar: appens kontrollkanal och telefonens ljud (A2DP).

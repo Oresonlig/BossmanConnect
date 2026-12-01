@@ -8,15 +8,22 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
+import android.service.notification.NotificationListenerService
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -210,6 +217,18 @@ class MainActivity : FlutterActivity() {
                 "status" -> onSession(result) { s -> statusOf(s) }
                 // Minutfrågan loggas inte (Niklas 2026-12-01); bara uteblivet svar syns.
                 "battery" -> onSession(result) { s -> s.battery(quiet = true) ?: (-1).also { log("Battery: no answer from the speaker.") } }
+                "media" -> result.success(MediaListener.current(this))
+                "mediaAccess" -> result.success(MediaListener.granted(this))
+                "openMediaAccess" -> {
+                    val direct = Intent("android.settings.NOTIFICATION_LISTENER_DETAIL_SETTINGS")
+                        .putExtra("android.provider.extra.NOTIFICATION_LISTENER_COMPONENT_NAME",
+                            MediaListener.component(this).flattenToString())
+                    val list = Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
+                    val ok = listOf(direct, list).any { i ->
+                        try { startActivity(i); true } catch (_: Exception) { false }
+                    }
+                    result.success(ok)
+                }
                 "clearLog" -> try {
                     logWriter.execute {
                         try { logFile.delete(); oldLogFile.delete() } catch (_: Exception) {}
@@ -494,10 +513,19 @@ class MainActivity : FlutterActivity() {
                 val on = f.payload[0].toInt() != 0
                 mainHandler.post { channel.invokeMethod("charging", on) }
             }
+            // 05 04 03 03 <00 stopp | 01 spelar | 02 paus> <position i s, 16 bit> (br3). Kommer bara vid ändring,
+            // så Flutter räknar upp själv mellan dem.
+            if (f.block == 0x05 && f.func == 0x04 && f.op == BoseProtocol.OP_STATUS && f.payload.size >= 3) {
+                val state = f.payload[0].toInt() and 0xFF
+                val pos = ((f.payload[1].toInt() and 0xFF) shl 8) or (f.payload[2].toInt() and 0xFF)
+                mainHandler.post { channel.invokeMethod("playState", mapOf("state" to state, "position" to pos)) }
+            }
             nowPlaying.feed(f)?.let { (title, artist, album) ->
                 mainHandler.post {
                     channel.invokeMethod("nowPlaying", mapOf("title" to title, "artist" to artist, "album" to album))
                 }
+                // Ny låt: högtalaren skickar ingen ny position själv (fälttest 20:35) — fråga, så att klockan börjar rätt.
+                try { s.requestPosition() } catch (_: Exception) {}
             }
             watchPartner(f)
         }
@@ -822,5 +850,55 @@ class MainActivity : FlutterActivity() {
         private const val LOG_COPY_CHARS = 150_000
         private const val RELINK_MAX = 3
         private const val RELINK_WINDOW_MS = 30 * 60 * 1000L
+    }
+}
+
+/**
+ * Tom tjänst: finns bara för att Android ska kunna ge appen "Notification access", som krävs för att läsa
+ * spelarens mediasession (låtens längd och position). Högtalaren skickar aldrig längden (Niklas 2026-12-01:
+ * vill se tid kvar av låten/sagan). Appen läser inga notiser. Ligger i den här filen för att inte lägga
+ * till en ny fil i repot.
+ */
+class MediaListener : NotificationListenerService() {
+    companion object {
+        fun component(context: Context) = ComponentName(context, MediaListener::class.java)
+
+        fun granted(context: Context): Boolean = try {
+            val enabled = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners") ?: ""
+            val me = component(context)
+            enabled.split(':').any { ComponentName.unflattenFromString(it) == me }
+        } catch (_: Exception) {
+            false
+        }
+
+        /**
+         * Position och längd (ms) från appen som spelar (Spotify, Storytel …). null = ingen åtkomst eller
+         * ingen spelare. En spelande session vinner, annars den senast aktiva.
+         */
+        fun current(context: Context): Map<String, Any?>? {
+            if (!granted(context)) return null
+            return try {
+                val msm = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+                val sessions: List<MediaController> = msm.getActiveSessions(component(context))
+                val c = sessions.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                    ?: sessions.firstOrNull() ?: return null
+                val state = c.playbackState ?: return null
+                val playing = state.state == PlaybackState.STATE_PLAYING
+                var pos = state.position
+                if (playing && state.lastPositionUpdateTime > 0) {
+                    pos += ((SystemClock.elapsedRealtime() - state.lastPositionUpdateTime) * state.playbackSpeed).toLong()
+                }
+                val meta = c.metadata
+                val duration = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+                mapOf(
+                    "position" to pos.coerceAtLeast(0L),
+                    "duration" to duration,
+                    "playing" to playing,
+                    "title" to meta?.getString(MediaMetadata.METADATA_KEY_TITLE),
+                )
+            } catch (_: Exception) {
+                null // SecurityException om åtkomsten dragits in m.m.
+            }
+        }
     }
 }
