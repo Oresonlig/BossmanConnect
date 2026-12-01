@@ -99,13 +99,16 @@ internal class FrameReader(private val input: InputStream, private val log: (Str
     /** Senaste anslutningssteg per enhet (04 01 06 07 <adr> <steg>), även om ramen lästes av ett annat anrop. */
     val deviceSteps = mutableMapOf<String, Int>()
 
-    /** Väntar på en ram som matchar [match]; loggar allt som kommer. null vid timeout. */
-    fun await(millis: Long, match: (Frame) -> Boolean): Frame? {
+    /**
+     * Väntar på en ram som matchar [match]; loggar allt som kommer utom ramar som matchar [quiet]
+     * (batterifrågan varje minut — Niklas 2026-12-01: loggen blev milslång). null vid timeout.
+     */
+    fun await(millis: Long, quiet: ((Frame) -> Boolean)? = null, match: (Frame) -> Boolean): Frame? {
         val end = System.currentTimeMillis() + millis
         while (true) {
             while (true) {
                 val f = next() ?: break
-                log("← $f")
+                if (quiet?.invoke(f) != true) log("← $f")
                 if (f.block == 0x04 && f.func == 0x01 && f.op == BoseProtocol.OP_PROCESSING && f.payload.size >= 7) {
                     deviceSteps[f.payload.copyOfRange(0, 6).toAddress()] = f.payload[6].toInt() and 0xFF
                 }
@@ -194,9 +197,11 @@ class BoseSession internal constructor(
 
     val isOpen: Boolean get() = socket.isConnected
 
-    private fun send(vararg bytes: Int) {
+    private fun send(vararg bytes: Int) = send(false, *bytes)
+
+    private fun send(quiet: Boolean, vararg bytes: Int) {
         val b = ByteArray(bytes.size) { bytes[it].toByte() }
-        log("→ ${b.toHex()}")
+        if (!quiet) log("→ ${b.toHex()}")
         out.write(b)
         out.flush()
     }
@@ -209,10 +214,14 @@ class BoseSession internal constructor(
     /** Lyssnar på alla inlästa ramar. */
     fun listen(cb: (Frame) -> Unit) { reader.onFrame = cb }
 
-    /** Batteri i procent, eller null om högtalaren inte svarar. */
-    fun battery(): Int? {
-        send(0x02, 0x02, BoseProtocol.OP_GET, 0x00)
-        val f = reader.await(2500) { it.isReply(0x02, 0x02) } ?: return null
+    /**
+     * Batteri i procent, eller null om högtalaren inte svarar. [quiet] = minutfrågan: varken frågan eller
+     * ett vanligt svar loggas (andra ramar som kommer samtidigt loggas som vanligt).
+     */
+    fun battery(quiet: Boolean = false): Int? {
+        send(quiet, 0x02, 0x02, BoseProtocol.OP_GET, 0x00)
+        val hush: ((Frame) -> Boolean)? = if (quiet) { f -> f.isReply(0x02, 0x02) && f.op == BoseProtocol.OP_STATUS } else null
+        val f = reader.await(2500, hush) { it.isReply(0x02, 0x02) } ?: return null
         if (f.op != BoseProtocol.OP_STATUS || f.payload.isEmpty()) return null
         return (f.payload[0].toInt() and 0xFF).takeIf { it in 0..100 }
     }
@@ -303,7 +312,7 @@ class BoseSession internal constructor(
     private fun awaitUnlessAborted(millis: Long, aborted: () -> Boolean, match: (Frame) -> Boolean): Frame? {
         val end = System.currentTimeMillis() + millis
         while (System.currentTimeMillis() < end) {
-            reader.await(250, match)?.let { return it }
+            reader.await(250, match = match)?.let { return it }
             if (aborted()) return null
         }
         return null

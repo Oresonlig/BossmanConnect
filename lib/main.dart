@@ -419,8 +419,14 @@ class _HomePageState extends State<HomePage> {
     try {
       final level = await _bose.invokeMethod<int>('battery') ?? -1;
       if (mounted && level >= 0) {
+        final before = c.battery;
         setState(() {
-          if (c.setBattery(level)) _addLog(c.charging ? 'Charging ($level%)' : 'Not charging ($level%)');
+          if (c.setBattery(level)) {
+            _addLog(c.charging ? 'Charging ($level%)' : 'Not charging ($level%)');
+          } else if (before >= 0 && level != before) {
+            // Själva minutfrågan loggas inte längre, så nivåändringar skrivs här.
+            _addLog('Battery $level%');
+          }
         });
       }
     } on PlatformException {
@@ -1013,7 +1019,13 @@ class _HomePageState extends State<HomePage> {
                     ),
                     TextButton(
                       style: TextButton.styleFrom(foregroundColor: _muted),
-                      onPressed: _log.isEmpty ? null : () => setState(_log.clear),
+                      // Tömmer även den sparade loggen, annars kopierade långtrycket allt igen (Niklas 2026-12-01).
+                      onPressed: _log.isEmpty
+                          ? null
+                          : () {
+                              setState(_log.clear);
+                              _bose.invokeMethod('clearLog');
+                            },
                       child: const Text('CLEAR'),
                     ),
                   ],

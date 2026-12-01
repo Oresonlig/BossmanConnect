@@ -208,7 +208,16 @@ class MainActivity : FlutterActivity() {
                 }
                 "connect" -> connect(call.argument<String>("address") ?: "", call.argument<Boolean>("auto") ?: false, result)
                 "status" -> onSession(result) { s -> statusOf(s) }
-                "battery" -> onSession(result) { s -> s.battery() ?: -1 }
+                // Minutfrågan loggas inte (Niklas 2026-12-01); bara uteblivet svar syns.
+                "battery" -> onSession(result) { s -> s.battery(quiet = true) ?: (-1).also { log("Battery: no answer from the speaker.") } }
+                "clearLog" -> try {
+                    logWriter.execute {
+                        try { logFile.delete(); oldLogFile.delete() } catch (_: Exception) {}
+                        mainHandler.post { result.success(null) }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    result.success(null)
+                }
                 "party" -> {
                     abortParty = false
                     linkedPartner = null
