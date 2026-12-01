@@ -77,7 +77,7 @@ class MainActivity : FlutterActivity() {
     private var batteryReceiver: BroadcastReceiver? = null
     private var audioReceiver: BroadcastReceiver? = null
 
-    /** A2DP-proxyn: LÄSER bara om telefonens ljud går till en enhet (publikt API). Appen ansluter aldrig ljud själv. */
+    /** A2DP-proxyn: LÄSER om telefonens ljud går till en enhet (publikt API). Ansluta prövas via dolt API (tryConnectAudio). */
     @Volatile private var a2dp: BluetoothProfile? = null
 
     /** ABORT under pågående PARTY (Niklas 2026-11-28: dottern tryckte PARTY mot fel enhet och det gick inte att stoppa). */
@@ -388,6 +388,26 @@ class MainActivity : FlutterActivity() {
 
     // ---- Session mot vald högtalare ----
 
+    /**
+     * Försök starta telefonens ljud (A2DP) mot högtalaren, som Bose Connect gör (br4: telefonen öppnar A2DP
+     * före Bose-kanalen). Dolt API (BluetoothA2dp.connect) — kan nekas. Utfallet loggas; OPEN BLUETOOTH finns
+     * kvar som reserv.
+     */
+    private fun tryConnectAudio(device: BluetoothDevice) {
+        val proxy = a2dp ?: return log("Audio: Android's audio service isn't ready – skipping auto-connect.")
+        try {
+            val ok = proxy.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(proxy, device) as? Boolean
+            log(if (ok == true) "Audio: asked Android to connect the speaker's sound …" else "Audio: Android declined to connect the sound.")
+            // Bose Connect öppnade sin kanal ca 0,3 s efter ljudet; ge länken en stund att komma upp.
+            if (ok == true) Thread.sleep(1500)
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            val c = e.targetException
+            log("Audio: auto-connect not allowed (${c.javaClass.simpleName}: ${c.message ?: ""}).")
+        } catch (e: Exception) {
+            log("Audio: auto-connect not available (${e.javaClass.simpleName}).")
+        }
+    }
+
     /** Öppnar kontrollkanalen och minns vilken väg som fungerade för just den här högtalaren. */
     private fun openSession(device: BluetoothDevice): BoseSession? {
         val key = "route_${device.address}"
@@ -415,6 +435,9 @@ class MainActivity : FlutterActivity() {
         linkedPartner = null
         io.execute {
             session?.close(); session = null; sessionAddress = null
+            // Tillbaka i bygge 23 (Niklas 2026-12-01): utan den måste ljudet kopplas via OPEN BLUETOOTH.
+            // Fälttest 14:12 samma dag: telefonen fick ljudet 8 s efter anropet och musiken startade.
+            if (audioConnected(device) != true) tryConnectAudio(device)
             val s = openSession(device)
             if (s == null) {
                 // Ingen Bose-kanal (t.ex. Jabra): bara Androids batterinivå.
