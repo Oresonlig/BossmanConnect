@@ -19,27 +19,34 @@ internal fun parseAddress(s: String?): ByteArray? {
 }
 
 /**
- * Boses kontrollprotokoll (RFCOMM via SPP), avläst ur en btsnoop-logg av Bose Connect (2026-11-26):
+ * Boses kontrollprotokoll (RFCOMM via SPP), avläst ur btsnoop-loggar av Bose Connect (br3 2026-11-27, br4 2026-11-30):
  *   ramar = [block] [funktion] [operation] [längd] [payload]
- *   operation: 01 GET, 05 START, 03 STATUS, 07 RESULT, 06 PROCESSING, 04 ERROR
+ *   operation: 01 GET, 02 SET, 05 START, 03 STATUS, 07 RESULT, 06 PROCESSING, 04 ERROR
  * Högtalaren säger ingenting förrän telefonen skickar något.
  *
  * Observerat:
- *   00 01  firmware            → 00 01 03 05 "1.0.4"
- *   02 02  batteri             → 02 02 03 01 <procent>   (0x50 = 80 %, stämde med HFP-nivån)
- *   02 05  laddare             → 02 05 03 01 00 kom spontant när laddaren drogs ur (2026-11-29); 01 = laddar (antaget)
- *   05 01  ljudkälla           → 05 01 03 09 00 02 01 <telefon>   (ERROR 05 01 04 01 06 en stund efter länk)
+ *   00 01  firmware            → 00 01 03 05 "1.0.4"   (00 05 = "3.1.1", 00 07 = serienummer, 00 03 = 40 11 03 modell/färg)
+ *   01 01  START = hämta allt i block 01 (01 02 namn "00 Ninja", 01 03, 01 04 = 05 okänt)
+ *   01 03  läge: 81 = ingen party + voice prompts av, A1 = ingen party + på, 21 = PARTY (oavsett prompts).
+ *          SET 01 03 02 01 <b>. Skrivs ALDRIG av appen: under party betyder 0x20 inte "på" (br4), och
+ *          Bose Connect skriver den aldrig under party. "Party mode connected/disconnected" går inte att tysta.
+ *   02 02  batteri             → 02 02 03 01 <procent>
+ *   02 05  laddare             → 02 05 03 01 00 (GET 02 05 01 00 fungerar; kommer också själv). 01 = laddar (ej sett).
+ *   05 01  aktiv ljudkälla     → 05 01 03 09 00 02 01 <adr>. OBS: kan vara en ANNAN telefon som spelat senast.
+ *   05 02  START = hämta allt i block 05 (05 03, 05 04, 05 05 volym, 05 06 07)
+ *   05 03  uppspelning: START 05 03 05 01 01 = play (paus → spelar, br3)
+ *   05 04  spelläge            → 05 04 03 03 <00 stopp | 01 spelar | 02 paus> <position i s, 16 bit>
+ *   05 05  volym               → 05 05 03 02 <max 64> <nivå>
+ *   05 06  låtinfo; START 05 06 05 00 = skicka aktuell låt (05 06 04 01 0C = inget spelas)
  *   04 04  parade enheter      → 04 04 03 <n> <bitmask anslutna> <adr>…
- *   04 05  info om en enhet    → 04 05 03 <n> <adr> <3 byte> <namn>
+ *   04 05  info om en enhet    → 04 05 03 <n> <adr> <3–4 byte> <namn>
  *   04 01  party link          → 04 01 05 0D 90 <partner> <telefon>; klar när 04 01 06 07 <partner> 01 kommer
- *   04 02  unlink/koppla bort  → 04 02 05 06 <adr>   (partner eller annan ansluten enhet)
- *   05 06  låtinfo             → 05 06 03 <n> <00 titel | 01 artist | 02 album?> <text>
- *   01 03  voice prompts       → 01 03 03 05 <b> 00 04 CF DE (b & 0x20 = på); sätts med 01 03 02 01 <b>
+ *   04 02  unlink/koppla bort  → 04 02 05 06 <adr>; högtalaren bekräftar med 04 02 06 06 <adr>
  */
 object BoseProtocol {
     val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
 
-    /** Kanalen Bose Connect använde båda gångerna. Ninja har två SPP-poster, så UUID kan ge fel kanal. */
+    /** Kanalen Bose Connect använde varje gång (dlci 16). Ninja har två SPP-poster, så UUID kan ge fel kanal. */
     const val BOSE_CHANNEL = 8
 
     const val OP_GET = 0x01
@@ -74,6 +81,8 @@ class Frame(val block: Int, val func: Int, val op: Int, val payload: ByteArray) 
     fun isReply(block: Int, func: Int) =
         this.block == block && this.func == func &&
             (op == BoseProtocol.OP_STATUS || op == BoseProtocol.OP_RESULT || op == BoseProtocol.OP_ERROR)
+
+    fun startsWithAddress(addr: ByteArray) = payload.size >= 6 && payload.copyOfRange(0, 6).contentEquals(addr)
 
     override fun toString() =
         byteArrayOf(block.toByte(), func.toByte(), op.toByte(), payload.size.toByte()).toHex() +
@@ -127,17 +136,13 @@ internal class FrameReader(private val input: InputStream, private val log: (Str
 }
 
 /**
- * [speaker] = Bose-högtalare. Fälttest 2026-11-28: i 04 05-svaret är byten efter adressen C4/C5 för
- * Ninja och Lantern (0x80 satt, följt av 40 11 + en byte till) men 00/02/03 för telefoner (följt av 02 03).
- * Utan filtret valde appen fruns telefon som partner och skickade party-kommandot till den.
- */
-/**
  * Låtinfo som högtalaren skickar själv (fälttest 2026-11-28, fyra låtar):
  *   05 06 07 00                 början
  *   05 06 03 <len> 00 <text>    titel
  *   05 06 03 <len> 01 <text>    artist
  *   05 06 03 <len> 02 <text>    album (högtalaren kapar långa namn)
  *   05 06 06 00                 slut
+ * Utan låt skickar högtalaren titeln "Not Provided" (br3) — den blir tom titel.
  */
 class NowPlaying {
     private val parts = arrayOfNulls<String>(3)
@@ -153,6 +158,7 @@ class NowPlaying {
             }
             BoseProtocol.OP_PROCESSING -> {
                 val title = parts[0] ?: return null
+                if (title == "Not Provided") return Triple("", "", "")
                 return Triple(title, parts[1] ?: "", parts[2] ?: "")
             }
         }
@@ -160,7 +166,13 @@ class NowPlaying {
     }
 }
 
-class PairedDevice(val address: ByteArray, val name: String, val connected: Boolean, val speaker: Boolean)
+/**
+ * En post i högtalarens lista. [known] = 04 05-svaret kom, så [speaker] och [name] är säkra.
+ * [speaker] = Bose-högtalare: i 04 05-svaret är byten efter adressen C4/C5 för Ninja och Lantern (0x80 satt,
+ * följt av 40 11 + en byte till) men 00/02/03 för telefoner (fälttest 2026-11-28). Okänd typ får ALDRIG
+ * behandlas som telefon och kastas ut — det kan vara partnern i en pågående party.
+ */
+class PairedDevice(val address: ByteArray, val name: String, val connected: Boolean, val speaker: Boolean, val known: Boolean)
 
 /**
  * En öppen kontrollkanal mot en Bose-högtalare. Hålls öppen så länge appen vill (Bose Connect
@@ -172,8 +184,13 @@ class BoseSession internal constructor(
     private val reader: FrameReader,
     private val log: (String) -> Unit,
     val firmware: String,
+    /** "spp" eller "ch8" — vägen som fungerade, så att nästa öppning provar den först. */
+    val route: String,
 ) : AutoCloseable {
     private val out: OutputStream = socket.outputStream
+
+    /** Namn och typ per adress (04 05) — ändras inte under en session, så frågas bara en gång. */
+    private val infoCache = mutableMapOf<String, Pair<String, Boolean>>()
 
     val isOpen: Boolean get() = socket.isConnected
 
@@ -200,8 +217,27 @@ class BoseSession internal constructor(
         return (f.payload[0].toInt() and 0xFF).takeIf { it in 0..100 }
     }
 
-    /** Telefonens adress enligt högtalaren; null om den är upptagen. */
-    fun phone(): ByteArray? {
+    /** Laddaren i (true) / ur (false), null = inget svar. Svaret går också till lyssnaren. */
+    fun charger(): Boolean? {
+        send(0x02, 0x05, BoseProtocol.OP_GET, 0x00)
+        val f = reader.await(2000) { it.isReply(0x02, 0x05) } ?: return null
+        if (f.op != BoseProtocol.OP_STATUS || f.payload.isEmpty()) return null
+        return f.payload[0].toInt() != 0
+    }
+
+    /**
+     * Som Bose Connect vid varje anslutning: 05 02 05 00 (volym, spelläge) och 05 06 05 00 (aktuell låt).
+     * Svaren går till lyssnaren, så volym och låt syns direkt i stället för först vid nästa ändring.
+     */
+    fun requestPlayback() {
+        send(0x05, 0x02, BoseProtocol.OP_START, 0x00)
+        reader.await(1500) { it.block == 0x05 && it.func == 0x02 && (it.op == BoseProtocol.OP_PROCESSING || it.op == BoseProtocol.OP_ERROR) }
+        send(0x05, 0x06, BoseProtocol.OP_START, 0x00)
+        reader.await(1500) { it.block == 0x05 && it.func == 0x06 && (it.op == BoseProtocol.OP_PROCESSING || it.op == BoseProtocol.OP_ERROR) }
+    }
+
+    /** Aktiv ljudkälla enligt högtalaren (05 01) — kan vara en annan telefon. null om den är upptagen. */
+    fun audioSource(): ByteArray? {
         send(0x05, 0x01, BoseProtocol.OP_GET, 0x00)
         val f = reader.await(2500) { it.isReply(0x05, 0x01) } ?: return null
         if (f.op != BoseProtocol.OP_STATUS || f.payload.size < 9) return null
@@ -219,27 +255,33 @@ class BoseSession internal constructor(
         var i = 1
         while (i + 6 <= list.payload.size) {
             val addr = list.payload.copyOfRange(i, i + 6)
-            send(0x04, 0x05, BoseProtocol.OP_GET, 0x06, *addr.ints())
-            val info = reader.await(3000) {
-                it.isReply(0x04, 0x05) && it.payload.size >= 6 && it.payload.copyOfRange(0, 6).contentEquals(addr)
-            }
-            val ok = info != null && info.op == BoseProtocol.OP_STATUS && info.payload.size > 9
-            val speaker = ok && (info!!.payload[6].toInt() and 0x80) != 0
-            // Bose-poster har en byte mer före namnet än telefonposter (annars blir namnet "\u0003Ninja").
-            val nameStart = if (speaker) 10 else 9
-            val name = if (ok && info!!.payload.size > nameStart)
-                String(info.payload, nameStart, info.payload.size - nameStart, Charsets.UTF_8) else addr.toAddress()
-            result += PairedDevice(addr, name, (mask shr index) and 1 == 1, speaker)
+            val key = addr.toAddress()
+            val info = infoCache[key] ?: info(addr)?.also { infoCache[key] = it }
+            result += PairedDevice(
+                addr, info?.first ?: key, (mask shr index) and 1 == 1, info?.second ?: false, info != null,
+            )
             index++
             i += 6
         }
         return result
     }
 
+    /** (namn, är Bose-högtalare) ur 04 05, null om högtalaren inte svarade. */
+    private fun info(addr: ByteArray): Pair<String, Boolean>? {
+        send(0x04, 0x05, BoseProtocol.OP_GET, 0x06, *addr.ints())
+        val f = reader.await(3000) { it.isReply(0x04, 0x05) && it.startsWithAddress(addr) } ?: return null
+        if (f.op != BoseProtocol.OP_STATUS || f.payload.size <= 9) return null
+        val speaker = (f.payload[6].toInt() and 0x80) != 0
+        // Bose-poster har en byte mer före namnet än telefonposter (annars blir namnet "\u0003Ninja").
+        val nameStart = if (speaker) 10 else 9
+        if (f.payload.size <= nameStart) return null
+        return String(f.payload, nameStart, f.payload.size - nameStart, Charsets.UTF_8) to speaker
+    }
+
     /**
      * Party link med [partner]. Väntar tills högtalaren bekräftar att partnern anslutit.
      * [aborted] läses var 250:e ms. Avbryts efter länkkommandot skickas 04 02 <partner> (samma som unlink),
-     * så att högtalaren slutar försöka. EJ fälttestat att 04 02 stoppar ett pågående länkförsök.
+     * så att högtalaren slutar försöka.
      */
     fun party(partner: ByteArray, phone: ByteArray, aborted: () -> Boolean = { false }): Boolean {
         send(0x04, 0x01, BoseProtocol.OP_START, 0x0D, BoseProtocol.PARTY_MODE, *partner.ints(), *phone.ints())
@@ -251,7 +293,7 @@ class BoseSession internal constructor(
         log("Waiting for the partner speaker to connect …")
         val ok = awaitUnlessAborted(25000, aborted) {
             it.block == 0x04 && it.func == 0x01 && it.op == BoseProtocol.OP_PROCESSING && it.payload.size >= 7 &&
-                it.payload.copyOfRange(0, 6).contentEquals(partner) && it.payload[6].toInt() == 0x01
+                it.startsWithAddress(partner) && it.payload[6].toInt() == 0x01
         }
         if (ok == null && aborted()) return abortLink(partner)
         log(if (ok != null) "Partner connected." else "Partner never confirmed the connection.")
@@ -292,51 +334,26 @@ class BoseSession internal constructor(
         if (res == null) { log("No answer to the disconnect command."); return false }
         if (res.op == BoseProtocol.OP_ERROR) { log("Speaker refused the disconnect command."); return false }
         reader.await(5000) {
-            it.block == 0x04 && it.func == 0x02 && it.op == BoseProtocol.OP_PROCESSING && it.payload.size >= 6 &&
-                it.payload.copyOfRange(0, 6).contentEquals(address)
+            it.block == 0x04 && it.func == 0x02 && it.op == BoseProtocol.OP_PROCESSING && it.startsWithAddress(address)
         }
         reader.await(1000) { false }
         return true
     }
+
+    /** Senaste kända anslutningssteg för [device] (01/05/07), null = inget sett på den här kanalen. */
+    fun deviceStep(device: ByteArray): Int? = reader.deviceSteps[device.toAddress()]
 
     /**
      * Väntar på att högtalaren SJÄLV ansluter [device]: 04 01 06 07 <adr> <steg>, där steg 01 → 05 → 07
      * (07 = klart). Fälttest 2026-11-29: när värden försvann tog Lantern telefonen inom 5 s.
      * Returnerar senaste steget som kom, null = inget alls.
      */
-    /** Senaste kända anslutningssteg för [device] (01/05/07), null = inget sett på den här kanalen. */
-    fun deviceStep(device: ByteArray): Int? = reader.deviceSteps[device.toAddress()]
-
     fun awaitDeviceStep(device: ByteArray, step: Int, millis: Long): Int? {
         val key = device.toAddress()
         if ((reader.deviceSteps[key] ?: -1) < step) {
             reader.await(millis) { (reader.deviceSteps[key] ?: -1) >= step }
         }
         return reader.deviceSteps[key]
-    }
-
-    /**
-     * Voice prompts (br4 2026-11-30): läsning 01 03 03 05 <b> 00 04 CF DE, där b & 0x20 = på och 0x80 = ej
-     * party. Bose Connect satte med 01 03 02 01 <b> (21 = på, 01 = av), utan 0x80. Party-länken slår själv
-     * PÅ 0x20 (81 → 21) trots att prompts var avstängda. null = inget svar.
-     */
-    fun voicePrompts(): Int? {
-        send(0x01, 0x03, BoseProtocol.OP_GET, 0x00)
-        val f = reader.await(2500) { it.isReply(0x01, 0x03) } ?: return null
-        if (f.op != BoseProtocol.OP_STATUS || f.payload.isEmpty()) return null
-        return f.payload[0].toInt() and 0xFF
-    }
-
-    /**
-     * Sätter voice prompts på/av och behåller övriga bitar (troligen språk) ur [current] = senaste läsning.
-     * true = högtalaren bekräftade.
-     */
-    fun setVoicePrompts(on: Boolean, current: Int): Boolean {
-        val b = (current and 0x1F) or (if (on) 0x20 else 0)
-        send(0x01, 0x03, 0x02, 0x01, b)
-        val f = reader.await(2500) { it.isReply(0x01, 0x03) } ?: return false.also { log("No answer to the voice prompt setting.") }
-        if (f.op == BoseProtocol.OP_ERROR || f.payload.isEmpty()) return false.also { log("Speaker refused the voice prompt setting.") }
-        return (f.payload[0].toInt() and 0x20 != 0) == on
     }
 
     fun sendRaw(cmd: ByteArray) {
@@ -352,20 +369,20 @@ class BoseSession internal constructor(
         /**
          * Öppnar en kanal och kontrollerar att det är Boses kontrollkanal: frågar efter firmware
          * (00 01 01 00) och kräver svaret 00 01 03 …. null = ingen Bose-kanal (t.ex. Jabra).
+         * [preferred] = vägen som fungerade förra gången ("spp"/"ch8") provas först — fel SPP-post kostade 2 s.
          */
         @SuppressLint("MissingPermission")
-        fun open(device: BluetoothDevice, log: (String) -> Unit): BoseSession? {
-            val ways = listOf<Pair<String, () -> BluetoothSocket>>(
-                "SPP" to { device.createRfcommSocketToServiceRecord(BoseProtocol.SPP_UUID) },
-                "channel ${BoseProtocol.BOSE_CHANNEL}" to {
-                    device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-                        .invoke(device, BoseProtocol.BOSE_CHANNEL) as BluetoothSocket
-                },
-            )
+        fun open(device: BluetoothDevice, log: (String) -> Unit, preferred: String? = null): BoseSession? {
+            val spp: Pair<String, () -> BluetoothSocket> = "spp" to { device.createRfcommSocketToServiceRecord(BoseProtocol.SPP_UUID) }
+            val ch8: Pair<String, () -> BluetoothSocket> = "ch8" to {
+                device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                    .invoke(device, BoseProtocol.BOSE_CHANNEL) as BluetoothSocket
+            }
+            val ways = if (preferred == "ch8") listOf(ch8, spp) else listOf(spp, ch8)
             for ((name, make) in ways) {
                 var socket: BluetoothSocket? = null
                 try {
-                    log("Connecting via $name …")
+                    log("Connecting via ${if (name == "spp") "SPP" else "channel ${BoseProtocol.BOSE_CHANNEL}"} …")
                     socket = make()
                     socket.connect()
                     val reader = FrameReader(socket.inputStream, log)
@@ -377,7 +394,7 @@ class BoseSession internal constructor(
                     if (fw != null && fw.op == BoseProtocol.OP_STATUS) {
                         val version = String(fw.payload, Charsets.US_ASCII)
                         log("Bose control channel OK (firmware $version)")
-                        return BoseSession(socket, reader, log, version)
+                        return BoseSession(socket, reader, log, version, name)
                     }
                     log("  not the Bose control channel")
                     socket.close()

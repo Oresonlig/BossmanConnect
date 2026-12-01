@@ -114,9 +114,8 @@ class _HomePageState extends State<HomePage> {
   String? _nowPlaying; // "titel · artist" från högtalaren (05 06), null = inget känt
   int? _volume; // högtalarens volym i % (05 05), null = inget känt
   Connection? _conn;
-  String? _busy; // 'connect' | 'party' | 'unlink' | 'swap' | 'send'
+  String? _busy; // 'connect' | 'party' | 'relink' | 'unlink' | 'swap' | 'send'
   bool _showDetails = false;
-  bool _voicePrompts = false; // Niklas 2026-11-28: standard AV (party-länken slår annars på dem)
   Timer? _batteryPoll;
   int _autoReconnects = 0; // automatiska återanslutningar i rad (nollas när användaren trycker CONNECT)
 
@@ -136,7 +135,9 @@ class _HomePageState extends State<HomePage> {
     _bose.setMethodCallHandler((call) async {
       switch (call.method) {
         case 'log':
-          _addLog(call.arguments as String);
+          _addLog(call.arguments as String, persist: false); // redan sparad av Kotlin-sidan
+        case 'relink':
+          _onRelink(Map<String, Object?>.from(call.arguments as Map));
         case 'battery':
           _onBattery(Map<String, Object?>.from(call.arguments as Map));
         case 'audio':
@@ -156,7 +157,8 @@ class _HomePageState extends State<HomePage> {
           final m = Map<String, Object?>.from(call.arguments as Map);
           final title = (m['title'] as String?) ?? '';
           final artist = (m['artist'] as String?) ?? '';
-          if (mounted) setState(() => _nowPlaying = artist.isEmpty ? title : '$title · $artist');
+          // Tom titel = inget spelas (högtalarens "Not Provided").
+          if (mounted) setState(() => _nowPlaying = title.isEmpty ? null : (artist.isEmpty ? title : '$title · $artist'));
       }
     });
     _init();
@@ -229,7 +231,7 @@ class _HomePageState extends State<HomePage> {
     _commands.text = settings['commands'] ?? '';
     _selected = settings['primary'];
     _partner = settings['partner'];
-    _voicePrompts = settings['voicePrompts'] == '1';
+    _addLog('App started · build $currentBuild');
 
     final granted = await _bose.invokeMethod<bool>('requestPermission') ?? false;
     if (!granted) {
@@ -318,16 +320,20 @@ class _HomePageState extends State<HomePage> {
       });
     }
     _addLog('Disconnected from the speaker.');
+    // Under SWAP har sessionen redan bytts till partnern — återanslut aldrig till den gamla värden
+    // (den skulle kunna ta tillbaka telefonens ljud).
+    if (_busy == 'swap') return;
     // Högtalaren kan kasta ut kontrollkanalen (fälttest 2026-11-27: "Broken pipe" efter misslyckad party).
-    // Anslut igen automatiskt, högst två gånger i rad tills användaren själv trycker CONNECT.
+    // Anslut igen automatiskt, högst två gånger i rad tills användaren själv trycker CONNECT. Den automatiska
+    // anslutningen läser bara (ingen utkastning), och väntar 5 s så att högtalaren hinner lugna sig.
     if (address == null || _autoReconnects >= 2) return;
     _autoReconnects++;
-    _addLog('Reconnecting in 3 s (attempt $_autoReconnects of 2) …');
+    _addLog('Reconnecting in 5 s (attempt $_autoReconnects of 2) …');
     _reconnectLater(address, 0);
   }
 
   void _reconnectLater(String address, int tries) {
-    Future.delayed(const Duration(seconds: 3), () {
+    Future.delayed(const Duration(seconds: 5), () {
       if (!mounted || _selected != address || _conn != null) return;
       if (_busy != null) {
         if (tries < 10) _reconnectLater(address, tries + 1);
@@ -376,8 +382,10 @@ class _HomePageState extends State<HomePage> {
       _volume = null;
     });
     try {
-      final raw = await _bose.invokeMapMethod<String, Object?>('connect', {'address': address}) ?? {};
+      final raw = await _bose.invokeMapMethod<String, Object?>('connect', {'address': address, 'auto': auto}) ?? {};
       final c = _parseConnection(address, raw);
+      // Laddarflaggan (02 05) läses direkt vid anslutning.
+      if (raw['charging'] case final bool plugged) c.charging = plugged;
       if (c.bose && c.battery < 0) c.battery = _selectedSpeaker?.battery ?? -1;
       c.audio ??= _selectedSpeaker?.audio;
       setState(() {
@@ -508,7 +516,7 @@ class _HomePageState extends State<HomePage> {
 
   /// ABORT under LINKING (Niklas 2026-11-28). Native-sidan avbryter vid nästa kontrollpunkt.
   Future<void> _abortParty() async {
-    if (_busy != 'party' || _aborting) return;
+    if ((_busy != 'party' && _busy != 'relink') || _aborting) return;
     setState(() => _aborting = true);
     _addLog('Aborting …');
     try {
@@ -518,14 +526,24 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _setVoicePrompts(bool on) async {
-    setState(() => _voicePrompts = on);
-    try {
-      final ok = await _bose.invokeMethod<bool>('setVoicePrompts', {'on': on});
-      if (ok == false) _addLog("Couldn't change voice prompts on the speaker – saved for next connect.");
-    } on PlatformException catch (e) {
-      _addLog(e.message ?? e.code);
+  /// Automatisk återlänkning när partnern tappats under spelning (Kotlin-sidan sköter själva länken).
+  void _onRelink(Map<String, Object?> m) {
+    if (!mounted) return;
+    final state = m['state'] as String?;
+    final partner = m['partner'] as String?;
+    if (state == 'start') {
+      if (_busy == null) setState(() => _busy = 'relink');
+      return;
     }
+    final ok = state == 'done' && m['ok'] == true;
+    setState(() {
+      if (_busy == 'relink') _busy = null;
+      _aborting = false;
+      final c = _conn;
+      if (c != null && partner != null) {
+        c.partners = [for (final p in c.partners) p.address == partner ? Partner(p.name, p.address, ok) : p];
+      }
+    });
   }
 
   Future<void> _sendRaw() async {
@@ -541,7 +559,9 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  void _addLog(String msg) {
+  /// [persist] = spara i loggfilen (Niklas 2026-12-01). Rader från Kotlin-sidan är redan sparade.
+  void _addLog(String msg, {bool persist = true}) {
+    if (persist) _bose.invokeMethod('writeLog', msg).catchError((_) => null);
     if (!mounted) return;
     final now = DateTime.now();
     String two(int n) => n.toString().padLeft(2, '0');
@@ -551,9 +571,18 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
-  void _copyLog() {
-    Clipboard.setData(ClipboardData(text: _log.join('\n')));
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Log copied')));
+  /// Kopierar den SPARADE loggen (överlever omstart, senaste ca 1–2 dygnen) — skärmens logg om filen saknas.
+  Future<void> _copyLog() async {
+    String text = '';
+    try {
+      text = await _bose.invokeMethod<String>('savedLog') ?? '';
+    } on PlatformException {
+      // faller tillbaka på skärmens logg
+    }
+    if (text.isEmpty) text = _log.join('\n');
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved log copied')));
   }
 
   // ---------------- UI ----------------
@@ -869,7 +898,7 @@ class _HomePageState extends State<HomePage> {
     for (final p in c.partners) {
       if (p.linked) linkedPartner = p;
     }
-    final partying = _busy == 'party';
+    final partying = _busy == 'party' || _busy == 'relink';
     final unlinking = _busy == 'unlink';
     final swapping = _busy == 'swap';
     return _panel(
@@ -938,18 +967,6 @@ class _HomePageState extends State<HomePage> {
                   ),
               ],
             ),
-          // Party-länken slår själv på högtalarens röstmeddelanden; appen stänger av dem igen om detta är av.
-          Row(
-            children: [
-              const Icon(Icons.record_voice_over_rounded, size: 18, color: _muted),
-              const SizedBox(width: 8),
-              const Expanded(child: Text('Voice prompts', style: TextStyle(color: _muted, fontSize: 13))),
-              Switch(
-                value: _voicePrompts,
-                onChanged: _busy != null ? null : _setVoicePrompts,
-              ),
-            ],
-          ),
         ],
       ),
     );
