@@ -170,7 +170,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           final text = title.isEmpty ? null : (artist.isEmpty ? title : '$title · $artist');
           if (mounted) {
             setState(() {
-              // Ny låt börjar från noll tills högtalaren svarat på positionsfrågan.
+              // Ny låt börjar från noll (ingen positionsfråga längre, bygge 26).
               if (text != _nowPlaying) {
                 _spkPos = 0;
                 _spkPosAt = DateTime.now();
@@ -451,20 +451,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     // Under SWAP har sessionen redan bytts till partnern — återanslut aldrig till den gamla värden
     // (den skulle kunna ta tillbaka telefonens ljud).
     if (_busy == 'swap') return;
-    // Högtalaren kan kasta ut kontrollkanalen (fälttest 2026-11-27: "Broken pipe" efter misslyckad party).
-    // Anslut igen automatiskt, högst två gånger i rad tills användaren själv trycker CONNECT. Den automatiska
-    // anslutningen läser bara (ingen utkastning), och väntar 5 s så att högtalaren hinner lugna sig.
-    if (address == null || _autoReconnects >= 2) return;
-    _autoReconnects++;
-    _addLog('Reconnecting in 5 s (attempt $_autoReconnects of 2) …');
-    _reconnectLater(address, 0);
+    if (address != null) _scheduleReconnect(address);
   }
 
-  void _reconnectLater(String address, int tries) {
-    Future.delayed(const Duration(seconds: 5), () {
+  /// Högtalaren kan kasta ut kontrollkanalen (fälttest 2026-11-27: "Broken pipe" efter misslyckad party).
+  /// Anslut igen automatiskt, högst [_maxAutoReconnects] gånger i rad tills användaren själv trycker CONNECT,
+  /// med växande paus (5, 10, 15 s): 2026-12-02 svarade Ninja inte 7 s efter tappet men gjorde det 25 s efter.
+  /// Den automatiska anslutningen kastar inte ut någon.
+  static const _maxAutoReconnects = 3;
+
+  void _scheduleReconnect(String address) {
+    if (_autoReconnects >= _maxAutoReconnects) return;
+    _autoReconnects++;
+    final wait = 5 * _autoReconnects;
+    _addLog('Reconnecting in $wait s (attempt $_autoReconnects of $_maxAutoReconnects) …');
+    _reconnectLater(address, wait, 0);
+  }
+
+  void _reconnectLater(String address, int seconds, int tries) {
+    Future.delayed(Duration(seconds: seconds), () {
       if (!mounted || _selected != address || _conn != null) return;
       if (_busy != null) {
-        if (tries < 10) _reconnectLater(address, tries + 1);
+        if (tries < 10) _reconnectLater(address, 5, tries + 1);
         return;
       }
       _connect(auto: true);
@@ -513,6 +521,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     try {
       final raw = await _bose.invokeMapMethod<String, Object?>('connect', {'address': address, 'auto': auto}) ?? {};
       final c = _parseConnection(address, raw);
+      // Automatisk återanslutning där Bose-kanalen inte svarade = misslyckad, inte "bara batteri"
+      // (2026-12-02 21:14:37 gav appen upp efter försök 1 och fick startas om).
+      if (auto && !c.bose) {
+        _addLog("The speaker's control channel didn't answer.");
+        _scheduleReconnect(address);
+        return;
+      }
       // Laddarflaggan (02 05) läses direkt vid anslutning.
       if (raw['charging'] case final bool plugged) c.charging = plugged;
       if (c.bose && c.battery < 0) c.battery = _selectedSpeaker?.battery ?? -1;

@@ -226,12 +226,6 @@ class BoseSession internal constructor(
         return (f.payload[0].toInt() and 0xFF).takeIf { it in 0..100 }
     }
 
-    /**
-     * Ber om spelläge + position (GET 05 04). Väntar inte: svaret 05 04 03 03 … går till lyssnaren vid nästa
-     * läsning. EJ fälttestat som fristående GET (05 04 kom hittills via 05 02 05 00-svepet och spontant).
-     */
-    fun requestPosition() = send(0x05, 0x04, BoseProtocol.OP_GET, 0x00)
-
     /** Laddaren i (true) / ur (false), null = inget svar. Svaret går också till lyssnaren. */
     fun charger(): Boolean? {
         send(0x02, 0x05, BoseProtocol.OP_GET, 0x00)
@@ -311,8 +305,22 @@ class BoseSession internal constructor(
                 it.startsWithAddress(partner) && it.payload[6].toInt() == 0x01
         }
         if (ok == null && aborted()) return abortLink(partner)
-        log(if (ok != null) "Partner connected." else "Partner never confirmed the connection.")
-        return ok != null
+        if (ok == null) { log("Partner never confirmed the connection."); return false }
+        log("Partner connected – waiting for its sound …")
+        // Steg 05 = partnerns ljud. Fälttest 2026-12-02: när party höll kom 05 inom 0,2–3 s; när Ninja släppte
+        // allt 5–10 s senare kom 05 aldrig. Steg 01 räcker alltså inte som "klart".
+        val key = partner.toAddress()
+        val sound = (reader.deviceSteps[key] ?: -1) >= 0x05 ||
+            awaitUnlessAborted(8000, aborted) { (reader.deviceSteps[key] ?: -1) >= 0x05 } != null
+        if (sound) { log("Partner's sound is up."); return true }
+        if (aborted()) return abortLink(partner)
+        // Inget steg 05: fråga listan innan vi river något — är partnern kvar behåller vi den.
+        val still = try { paired().any { it.connected && it.address.contentEquals(partner) } } catch (e: NoAnswer) { null }
+        return when (still) {
+            false -> { log("The partner fell off before its sound started."); false }
+            true -> { log("No sound step from the partner, but it is still linked – keeping it."); true }
+            null -> { log("No sound step from the partner and the speaker is busy – keeping the link."); true }
+        }
     }
 
     private fun awaitUnlessAborted(millis: Long, aborted: () -> Boolean, match: (Frame) -> Boolean): Frame? {

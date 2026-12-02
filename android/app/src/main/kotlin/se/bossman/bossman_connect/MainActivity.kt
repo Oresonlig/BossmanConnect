@@ -97,6 +97,12 @@ class MainActivity : FlutterActivity() {
      */
     @Volatile private var linkedPartner: String? = null
     @Volatile private var relinkPending = false
+
+    /**
+     * Partnern som var länkad när kanalen bröts (fälttest 2026-12-02: Ninja släppte partner, ljud och kanal på en
+     * gång). Den automatiska återanslutningen länkar om den. Nollas av allt användaren själv gör.
+     */
+    @Volatile private var lostPartner: String? = null
     private val relinkTimes = mutableListOf<Long>()
 
     // ---- Logg till fil (Niklas 2026-12-01: loggen försvann när appen stängdes) ----
@@ -240,6 +246,7 @@ class MainActivity : FlutterActivity() {
                 "party" -> {
                     abortParty = false
                     linkedPartner = null
+                    lostPartner = null
                     onSession(result) { s -> userParty(s, call.argument<String>("partner")) }
                 }
                 // Körs på huvudtråden (I/O-tråden är upptagen med party): sätter bara flaggan som party läser.
@@ -249,10 +256,12 @@ class MainActivity : FlutterActivity() {
                 }
                 "unlink" -> {
                     linkedPartner = null
+                    lostPartner = null
                     onSession(result) { s -> linkedPartner = null; unlink(s, call.argument<String>("partner")) }
                 }
                 "swap" -> {
                     linkedPartner = null
+                    lostPartner = null
                     onSession(result) { s -> linkedPartner = null; swap(s, call.argument<String>("partner")) }
                 }
                 "sendRaw" -> {
@@ -266,6 +275,7 @@ class MainActivity : FlutterActivity() {
                 }
                 "disconnect" -> {
                     linkedPartner = null
+                    lostPartner = null
                     io.execute {
                         session?.close(); session = null; sessionAddress = null
                         mainHandler.post { result.success(null) }
@@ -426,8 +436,13 @@ class MainActivity : FlutterActivity() {
         try {
             val ok = proxy.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(proxy, device) as? Boolean
             log(if (ok == true) "Audio: asked Android to connect the speaker's sound …" else "Audio: Android declined to connect the sound.")
-            // Bose Connect öppnade sin kanal ca 0,3 s efter ljudet; ge länken en stund att komma upp.
-            if (ok == true) Thread.sleep(1500)
+            if (ok != true) return
+            // Bose Connect öppnade sin kanal ca 0,3 s EFTER att ljudet var uppe. Fälttest 2026-12-02 21:13: kanalen
+            // öppnad 1,5 s efter förfrågan, medan Ninja ännu anslöt ljudet → Ninja slutade svara och stängde kanalen.
+            val end = System.currentTimeMillis() + 10000
+            while (audioConnected(device) != true && System.currentTimeMillis() < end) Thread.sleep(250)
+            log(if (audioConnected(device) == true) "Audio: connected." else "Audio: not connected after 10 s – continuing.")
+            Thread.sleep(500)
         } catch (e: java.lang.reflect.InvocationTargetException) {
             val c = e.targetException
             log("Audio: auto-connect not allowed (${c.javaClass.simpleName}: ${c.message ?: ""}).")
@@ -461,6 +476,7 @@ class MainActivity : FlutterActivity() {
             return
         }
         linkedPartner = null
+        if (!auto) lostPartner = null
         io.execute {
             session?.close(); session = null; sessionAddress = null
             // Tillbaka i bygge 23 (Niklas 2026-12-01): utan den måste ljudet kopplas via OPEN BLUETOOTH.
@@ -484,6 +500,14 @@ class MainActivity : FlutterActivity() {
                 val st = statusOf(s)
                 val charging = s.charger()
                 s.requestPlayback()
+                // Kanalen bröts mitt i en party och partnern är inte länkad längre → länka om (räknas mot RELINK_MAX).
+                val lp = lostPartner
+                if (auto && lp != null && linkedPartner == null && sessionAddress?.equals(lp, ignoreCase = true) != true) {
+                    lostPartner = null
+                    linkedPartner = lp
+                    // En återlänkning som redan väntar (tappet kom före kanalbrottet) tar den nu, med den nya sessionen.
+                    if (!relinkPending) scheduleRelink(lp, "the connection dropped during the party")
+                }
                 st + ("charging" to charging)
             } catch (e: NoAnswer) {
                 log(e.message ?: "no answer")
@@ -521,11 +545,11 @@ class MainActivity : FlutterActivity() {
                 mainHandler.post { channel.invokeMethod("playState", mapOf("state" to state, "position" to pos)) }
             }
             nowPlaying.feed(f)?.let { (title, artist, album) ->
+                // Ingen GET 05 04 här (bort i bygge 26): Bose Connect skickar den aldrig, den kunde gå mitt i en
+                // länkning, och båda party-tappen 2026-12-02 kom strax efter den. Ny låt = klockan börjar på 0.
                 mainHandler.post {
                     channel.invokeMethod("nowPlaying", mapOf("title" to title, "artist" to artist, "album" to album))
                 }
-                // Ny låt: högtalaren skickar ingen ny position själv (fälttest 20:35) — fråga, så att klockan börjar rätt.
-                try { s.requestPosition() } catch (_: Exception) {}
             }
             watchPartner(f)
         }
@@ -614,6 +638,7 @@ class MainActivity : FlutterActivity() {
 
     private fun closeAfterError(e: Exception) {
         log("Connection error: ${e.message ?: e.javaClass.simpleName}")
+        linkedPartner?.let { lostPartner = it }
         linkedPartner = null
         session?.close(); session = null; sessionAddress = null
         mainHandler.post { channel.invokeMethod("disconnected", null) }
