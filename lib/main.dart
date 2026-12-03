@@ -110,6 +110,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   DateTime? _spkPosAt;
   bool _spkPlaying = false;
   Map<String, Object?>? _media; // position/duration i ms från spelarappen, null = okänt
+  DateTime? _mediaAt; // när _media lästes
+  int _mediaTicks = 0; // sekunder sedan förra frågan räknas via % 5; 0 = fråga vid nästa tick
   bool _mediaAccess = false;
   Timer? _clock;
 
@@ -174,6 +176,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               if (text != _nowPlaying) {
                 _spkPos = 0;
                 _spkPosAt = DateTime.now();
+                _mediaTicks = 0;
               }
               _nowPlaying = text;
             });
@@ -215,9 +218,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final c = _conn;
     if (c == null || !c.bose || _nowPlaying == null || !mounted) return;
     if (_mediaAccess) {
+      // Spelarappen frågas var 5:e sekund (och direkt vid ny låt); däremellan räknar klockan själv.
+      if (_mediaTicks++ % 5 != 0) {
+        setState(() {});
+        return;
+      }
       try {
         final raw = await _bose.invokeMethod<Map>('media');
-        if (mounted) setState(() => _media = raw == null ? null : Map<String, Object?>.from(raw));
+        if (mounted) {
+          setState(() {
+            _media = raw == null ? null : Map<String, Object?>.from(raw);
+            _mediaAt = DateTime.now();
+          });
+        }
       } on PlatformException {
         if (mounted) setState(() => _media = null);
       }
@@ -231,7 +244,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final m = _media;
     final dur = (m?['duration'] as int?) ?? 0;
     if (m != null && dur > 0) {
-      final pos = ((m['position'] as int?) ?? 0) ~/ 1000;
+      final at = _mediaAt;
+      final since = m['playing'] == true && at != null ? DateTime.now().difference(at).inMilliseconds : 0;
+      final pos = (((m['position'] as int?) ?? 0) + since) ~/ 1000;
       return (pos.clamp(0, dur ~/ 1000).toInt(), dur ~/ 1000);
     }
     final p = _spkPos;
@@ -246,6 +261,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _spkPosAt = null;
     _spkPlaying = false;
     _media = null;
+    _mediaAt = null;
+    _mediaTicks = 0;
   }
 
   /// Tunn förloppslinje + "spelat / längd" och "−kvar". Utan längd: bara spelat + länk till åtkomsten.

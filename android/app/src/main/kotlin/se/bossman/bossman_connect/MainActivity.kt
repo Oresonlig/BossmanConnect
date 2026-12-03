@@ -13,6 +13,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
@@ -24,6 +25,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
+import android.view.KeyEvent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -564,7 +566,7 @@ class MainActivity : FlutterActivity() {
         val lp = linkedPartner ?: return
         if (relinkPending) return
         val partner = parseAddress(lp) ?: return
-        val dropped = f.block == 0x04 && f.func == 0x02 && f.op == BoseProtocol.OP_PROCESSING && f.startsWithAddress(partner)
+        val dropped = f.block == 0x04 && f.func == 0x02 && f.op == BoseProtocol.OP_RESULT && f.startsWithAddress(partner)
         val partyOff = f.block == 0x01 && f.func == 0x03 && f.op == BoseProtocol.OP_STATUS &&
             f.payload.isNotEmpty() && (f.payload[0].toInt() and 0x80) != 0
         if (dropped || partyOff) scheduleRelink(lp, if (dropped) "speaker reported the partner gone" else "party mode ended")
@@ -719,12 +721,29 @@ class MainActivity : FlutterActivity() {
             return true
         }
         val phone = findPhone(s, paired)
-            ?: return false.also { log("Speaker is busy and this phone's address isn't known yet – try again in a minute.") }
+            ?: return false.also { log("The speaker didn't say which phone is playing and this phone's address isn't known yet – try again in a minute.") }
         if (abortParty) return aborted()
         if (phone.sure && paired != null) makeRoom(s, "the speaker", paired, listOf(phone.address, partner))
         if (abortParty) return aborted()
         waitForPhoneAudio(s, phone.address)
         if (abortParty) return aborted()
+        val paused = pauseMusic(s)
+        if (abortParty) { if (paused) resumeMusic(); return aborted() }
+        val ok = linkTwice(s, partner, phone)
+        if (ok) {
+            // Redan nu, så att ett avbrott under väntan nedan räknas som tappad party (lostPartner → återlänkning).
+            linkedPartner = partner.toAddress()
+            // Låt rollbytet och partnerns ljud sätta sig innan något strömmar eller skickas igen.
+            s.settle(3000)
+            if (paused) resumeMusic()
+        } else if (paused) {
+            // Dog länken spelar telefonen annars upp i sin egen högtalare.
+            log("The music stays paused – press play when the speaker is back.")
+        }
+        return ok
+    }
+
+    private fun linkTwice(s: BoseSession, partner: ByteArray, phone: Phone): Boolean {
         if (s.party(partner, phone.address) { abortParty }) return true
         if (abortParty) return false
 
@@ -736,6 +755,39 @@ class MainActivity : FlutterActivity() {
         waitForPhoneAudio(s, phone.address)
         if (abortParty) return aborted()
         return s.party(partner, phone.address) { abortParty }
+    }
+
+    /**
+     * Pausar spelaren före länkning (br3/br4 2026-12-03, och Boses eget råd). När partnern anslutit byter värden
+     * roll till central på telefonlänken. Android spärrar det bytet så länge ljud strömmar och släpper spärren
+     * först när strömmen stängts, ca 3 s efter paus. I br3 startade strömmen 140 ms efter partnerns steg 01,
+     * mitt i bytet, och hela telefonlänken dog. Returnerar true om appen pausade (då startar den också igen).
+     */
+    private fun pauseMusic(s: BoseSession): Boolean {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (!am.isMusicActive) return false
+        log("Pausing the music while the speakers link …")
+        mediaKey(am, KeyEvent.KEYCODE_MEDIA_PAUSE)
+        val end = System.currentTimeMillis() + 3000
+        while (am.isMusicActive && System.currentTimeMillis() < end) s.settle(250)
+        if (am.isMusicActive) { log("The player didn't pause – linking anyway."); return false }
+        var left = STREAM_CLOSE_MS
+        while (left > 0 && !abortParty) { s.settle(250); left -= 250 }
+        return true
+    }
+
+    private fun resumeMusic() {
+        log("Starting the music again.")
+        mediaKey(getSystemService(Context.AUDIO_SERVICE) as AudioManager, KeyEvent.KEYCODE_MEDIA_PLAY)
+    }
+
+    private fun mediaKey(am: AudioManager, code: Int) {
+        try {
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        } catch (e: Exception) {
+            log("Couldn't send the media key (${e.javaClass.simpleName}).")
+        }
     }
 
     /** Fälttest 2026-11-30: länk skickad medan värden ännu anslöt telefonens ljud (steg 05) → fel 0B. */
@@ -825,7 +877,7 @@ class MainActivity : FlutterActivity() {
         val partner = parseAddress(partnerAddress) ?: return null.also { log("Pick a partner speaker first.") }
         val paired = try { s.paired() } catch (e: NoAnswer) { null }
         val phone = findPhone(s, paired)
-            ?: return null.also { log("Speaker is busy and this phone's address isn't known yet – try again in a minute.") }
+            ?: return null.also { log("The speaker didn't say which phone is playing and this phone's address isn't known yet – try again in a minute.") }
         val device = (try { adapter()?.getRemoteDevice(partner.toAddress()) } catch (_: Exception) { null })
             ?: return null.also { log("The partner speaker isn't paired with this phone.") }
         log("Swap: reaching the partner speaker …")
@@ -875,6 +927,9 @@ class MainActivity : FlutterActivity() {
         private const val LOG_COPY_CHARS = 150_000
         private const val RELINK_MAX = 3
         private const val RELINK_WINDOW_MS = 30 * 60 * 1000L
+
+        /** Paus → stängd ljudström tog ca 3 s i br3 (AVDTP SUSPEND); en sekunds marginal. */
+        private const val STREAM_CLOSE_MS = 4000
     }
 }
 

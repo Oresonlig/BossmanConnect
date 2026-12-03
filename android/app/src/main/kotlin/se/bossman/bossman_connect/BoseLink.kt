@@ -21,8 +21,14 @@ internal fun parseAddress(s: String?): ByteArray? {
 /**
  * Boses kontrollprotokoll (RFCOMM via SPP), avläst ur btsnoop-loggar av Bose Connect (br3 2026-11-27, br4 2026-11-30):
  *   ramar = [block] [funktion] [operation] [längd] [payload]
- *   operation: 01 GET, 02 SET, 05 START, 03 STATUS, 07 RESULT, 06 PROCESSING, 04 ERROR
+ *   operation: 01 GET, 02 SET, 05 START, 03 STATUS, 07 PROCESSING (kvitto direkt), 06 RESULT (klart), 04 ERROR
+ *   (namnen enligt Bose egen app; före 2026-12-03 hade koden 06/07 omvänt, samma bytes)
+ *   ERROR-payload börjar med en felkod, se [BoseProtocol.errorName].
  * Högtalaren säger ingenting förrän telefonen skickar något.
+ *
+ * Från andras avlyssning av närbesläktade modeller (EJ provat på Revolve+, används inte av appen än):
+ *   04 01 05 07 00 <adr>  anslut en parad källa      05 05 02 01 <nivå>  sätt volym
+ *   04 0b 02 01 <01 party | 02 stereo>               01 04 02 01 <min>   auto-avstängning
  *
  * Observerat:
  *   00 01  firmware            → 00 01 03 05 "1.0.4"   (00 05 = "3.1.1", 00 07 = serienummer, 00 03 = 40 11 03 modell/färg)
@@ -40,7 +46,10 @@ internal fun parseAddress(s: String?): ByteArray? {
  *   05 06  låtinfo; START 05 06 05 00 = skicka aktuell låt (05 06 04 01 0C = inget spelas)
  *   04 04  parade enheter      → 04 04 03 <n> <bitmask anslutna> <adr>…
  *   04 05  info om en enhet    → 04 05 03 <n> <adr> <3–4 byte> <namn>
- *   04 01  party link          → 04 01 05 0D 90 <partner> <telefon>; klar när 04 01 06 07 <partner> 01 kommer
+ *   04 01  party link          → 04 01 05 0D 90 <partner> <telefon>; klar när 04 01 06 07 <partner> 01 kommer.
+ *          Direkt efter steg 01 byter värden roll till central på telefonlänken (br3/br4, HCI). Misslyckas
+ *          bytet dör hela telefonlänken efter 5 s — det är "connection lost". Android spärrar bytet medan
+ *          ljud strömmar, så musiken pausas före länkning (MainActivity.pauseMusic).
  *   04 02  unlink/koppla bort  → 04 02 05 06 <adr>; högtalaren bekräftar med 04 02 06 06 <adr>
  */
 object BoseProtocol {
@@ -53,11 +62,29 @@ object BoseProtocol {
     const val OP_STATUS = 0x03
     const val OP_ERROR = 0x04
     const val OP_START = 0x05
-    const val OP_PROCESSING = 0x06
-    const val OP_RESULT = 0x07
+    const val OP_RESULT = 0x06
+    const val OP_PROCESSING = 0x07
 
     /** Party mode-flaggan Bose Connect skickade vid länkning. */
     const val PARTY_MODE = 0x90
+
+    /** Felkoden först i en ERROR-ram, enligt Bose egen app (stämmer med det vi sett: 0B, 0D, 04). */
+    fun errorName(code: Int): String = when (code) {
+        0x01 -> "wrong length"
+        0x03 -> "block not supported"
+        0x04 -> "function not supported"
+        0x05 -> "operation not supported"
+        0x06 -> "invalid data"
+        0x07 -> "no data available"
+        0x08 -> "runtime error"
+        0x09 -> "timeout"
+        0x0A -> "invalid state"
+        0x0B -> "device not found"
+        0x0C -> "busy"
+        0x0D -> "the other device didn't answer"
+        0x0E -> "no connection key"
+        else -> "error 0x%02X".format(code)
+    }
 
     /** En rad per kommando. Allt efter '#' är kommentar. Mellanslag/kolon/komma ignoreras. */
     fun parseCommands(text: String): List<ByteArray> =
@@ -80,13 +107,16 @@ class NoAnswer(what: String) : Exception("no answer to '$what' (speaker busy?)")
 class Frame(val block: Int, val func: Int, val op: Int, val payload: ByteArray) {
     fun isReply(block: Int, func: Int) =
         this.block == block && this.func == func &&
-            (op == BoseProtocol.OP_STATUS || op == BoseProtocol.OP_RESULT || op == BoseProtocol.OP_ERROR)
+            (op == BoseProtocol.OP_STATUS || op == BoseProtocol.OP_PROCESSING || op == BoseProtocol.OP_ERROR)
 
     fun startsWithAddress(addr: ByteArray) = payload.size >= 6 && payload.copyOfRange(0, 6).contentEquals(addr)
 
     override fun toString() =
         byteArrayOf(block.toByte(), func.toByte(), op.toByte(), payload.size.toByte()).toHex() +
-            (if (payload.isEmpty()) "" else " " + payload.toHex())
+            (if (payload.isEmpty()) "" else " " + payload.toHex()) +
+            (if (op == BoseProtocol.OP_ERROR && payload.isNotEmpty()) {
+                "  (" + BoseProtocol.errorName(payload[0].toInt() and 0xFF) + ")"
+            } else "")
 }
 
 /** Läser Bose-ramar ur strömmen; tål att flera ramar kommer i samma paket. */
@@ -109,7 +139,7 @@ internal class FrameReader(private val input: InputStream, private val log: (Str
             while (true) {
                 val f = next() ?: break
                 if (quiet?.invoke(f) != true) log("← $f")
-                if (f.block == 0x04 && f.func == 0x01 && f.op == BoseProtocol.OP_PROCESSING && f.payload.size >= 7) {
+                if (f.block == 0x04 && f.func == 0x01 && f.op == BoseProtocol.OP_RESULT && f.payload.size >= 7) {
                     deviceSteps[f.payload.copyOfRange(0, 6).toAddress()] = f.payload[6].toInt() and 0xFF
                 }
                 try { onFrame?.invoke(f) } catch (_: Exception) {}
@@ -154,12 +184,12 @@ class NowPlaying {
     fun feed(f: Frame): Triple<String, String, String>? {
         if (f.block != 0x05 || f.func != 0x06) return null
         when (f.op) {
-            BoseProtocol.OP_RESULT -> parts.fill(null)
+            BoseProtocol.OP_PROCESSING -> parts.fill(null)
             BoseProtocol.OP_STATUS -> if (f.payload.isNotEmpty()) {
                 val i = f.payload[0].toInt() and 0xFF
                 if (i in 0..2) parts[i] = String(f.payload, 1, f.payload.size - 1, Charsets.UTF_8)
             }
-            BoseProtocol.OP_PROCESSING -> {
+            BoseProtocol.OP_RESULT -> {
                 val title = parts[0] ?: return null
                 if (title == "Not Provided") return Triple("", "", "")
                 return Triple(title, parts[1] ?: "", parts[2] ?: "")
@@ -211,6 +241,9 @@ class BoseSession internal constructor(
     /** Läser in det högtalaren skickat på eget initiativ (loggas). */
     fun pump() { reader.await(0) { false } }
 
+    /** Väntar [millis] utan att skicka något; det högtalaren säger under tiden läses in och loggas. */
+    fun settle(millis: Long) { reader.await(millis) { false } }
+
     /** Lyssnar på alla inlästa ramar. */
     fun listen(cb: (Frame) -> Unit) { reader.onFrame = cb }
 
@@ -240,12 +273,12 @@ class BoseSession internal constructor(
      */
     fun requestPlayback() {
         send(0x05, 0x02, BoseProtocol.OP_START, 0x00)
-        reader.await(1500) { it.block == 0x05 && it.func == 0x02 && (it.op == BoseProtocol.OP_PROCESSING || it.op == BoseProtocol.OP_ERROR) }
+        reader.await(1500) { it.block == 0x05 && it.func == 0x02 && (it.op == BoseProtocol.OP_RESULT || it.op == BoseProtocol.OP_ERROR) }
         send(0x05, 0x06, BoseProtocol.OP_START, 0x00)
-        reader.await(1500) { it.block == 0x05 && it.func == 0x06 && (it.op == BoseProtocol.OP_PROCESSING || it.op == BoseProtocol.OP_ERROR) }
+        reader.await(1500) { it.block == 0x05 && it.func == 0x06 && (it.op == BoseProtocol.OP_RESULT || it.op == BoseProtocol.OP_ERROR) }
     }
 
-    /** Aktiv ljudkälla enligt högtalaren (05 01) — kan vara en annan telefon. null om den är upptagen. */
+    /** Aktiv ljudkälla enligt högtalaren (05 01) — kan vara en annan telefon. null om den inte svarar eller svarar med fel. */
     fun audioSource(): ByteArray? {
         send(0x05, 0x01, BoseProtocol.OP_GET, 0x00)
         val f = reader.await(2500) { it.isReply(0x05, 0x01) } ?: return null
@@ -301,7 +334,7 @@ class BoseSession internal constructor(
         // 2–6 s efter RESULT i Bose Connects logg.
         log("Waiting for the partner speaker to connect …")
         val ok = awaitUnlessAborted(25000, aborted) {
-            it.block == 0x04 && it.func == 0x01 && it.op == BoseProtocol.OP_PROCESSING && it.payload.size >= 7 &&
+            it.block == 0x04 && it.func == 0x01 && it.op == BoseProtocol.OP_RESULT && it.payload.size >= 7 &&
                 it.startsWithAddress(partner) && it.payload[6].toInt() == 0x01
         }
         if (ok == null && aborted()) return abortLink(partner)
@@ -357,7 +390,7 @@ class BoseSession internal constructor(
         if (res == null) { log("No answer to the disconnect command."); return false }
         if (res.op == BoseProtocol.OP_ERROR) { log("Speaker refused the disconnect command."); return false }
         reader.await(5000) {
-            it.block == 0x04 && it.func == 0x02 && it.op == BoseProtocol.OP_PROCESSING && it.startsWithAddress(address)
+            it.block == 0x04 && it.func == 0x02 && it.op == BoseProtocol.OP_RESULT && it.startsWithAddress(address)
         }
         reader.await(1000) { false }
         return true
