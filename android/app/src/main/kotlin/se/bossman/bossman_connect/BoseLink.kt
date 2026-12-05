@@ -34,8 +34,9 @@ internal fun parseAddress(s: String?): ByteArray? {
  *   00 01  firmware            → 00 01 03 05 "1.0.4"   (00 05 = "3.1.1", 00 07 = serienummer, 00 03 = 40 11 03 modell/färg)
  *   01 01  START = hämta allt i block 01 (01 02 namn "00 Ninja", 01 03, 01 04 = 05 okänt)
  *   01 03  läge: 81 = ingen party + voice prompts av, A1 = ingen party + på, 21 = PARTY (oavsett prompts).
- *          SET 01 03 02 01 <b>. Skrivs ALDRIG av appen: under party betyder 0x20 inte "på" (br4), och
- *          Bose Connect skriver den aldrig under party. "Party mode connected/disconnected" går inte att tysta.
+ *          SET 01 03 02 01 <b utan 0x80> (br4: 21 på, 01 av). Appen stänger av dem bara utanför party
+ *          (0x80 satt, [BoseSession.quietPrompts]): under party betyder 0x20 inte "på" (br4), och Bose Connect
+ *          skriver den aldrig då. Undantag: DISCONNECT ALL skriver 01 före unlink (test, party rivs ändå).
  *   02 02  batteri             → 02 02 03 01 <procent>
  *   02 05  laddare             → 02 05 03 01 00 (GET 02 05 01 00 fungerar; kommer också själv). 01 = laddar (ej sett).
  *   05 01  aktiv ljudkälla     → 05 01 03 09 00 02 01 <adr>. OBS: kan vara en ANNAN telefon som spelat senast.
@@ -276,6 +277,40 @@ class BoseSession internal constructor(
         reader.await(1500) { it.block == 0x05 && it.func == 0x02 && (it.op == BoseProtocol.OP_RESULT || it.op == BoseProtocol.OP_ERROR) }
         send(0x05, 0x06, BoseProtocol.OP_START, 0x00)
         reader.await(1500) { it.block == 0x05 && it.func == 0x06 && (it.op == BoseProtocol.OP_RESULT || it.op == BoseProtocol.OP_ERROR) }
+    }
+
+    /** Läget 01 03 (81 / A1 / 21 …), null = inget svar eller fel. */
+    fun promptState(): Int? {
+        send(0x01, 0x03, BoseProtocol.OP_GET, 0x00)
+        val f = reader.await(2000) { it.isReply(0x01, 0x03) } ?: return null
+        if (f.op != BoseProtocol.OP_STATUS || f.payload.isEmpty()) return null
+        return f.payload[0].toInt() and 0xFF
+    }
+
+    /** SET 01 03 02 01 <b>. true = högtalaren svarade utan fel. */
+    fun setPrompts(value: Int): Boolean {
+        send(0x01, 0x03, 0x02, 0x01, value)
+        val f = reader.await(2000) { it.isReply(0x01, 0x03) }
+        if (f == null) { log("No answer to the voice prompt setting."); return false }
+        if (f.op == BoseProtocol.OP_ERROR) { log("Speaker refused the voice prompt setting."); return false }
+        return true
+    }
+
+    /**
+     * Stänger av röstmeddelandena om de är på (Niklas 2026-12-05: "högtalarna varnar för allt"). Rör dem bara
+     * utanför party (0x80 satt) — skrivningen mitt i party var huvudmisstänkt för tappen 2026-11-30.
+     * Övriga bitar behålls (de låga är troligen språk).
+     */
+    fun quietPrompts() {
+        val b = promptState() ?: return log("Voice prompts: no answer – leaving them as they are.")
+        when {
+            (b and 0x80) == 0 -> log("Voice prompts: party mode – leaving them alone.")
+            (b and 0x20) == 0 -> log("Voice prompts are off.")
+            else -> {
+                log("Voice prompts are on – turning them off …")
+                if (setPrompts(b and 0x5F)) log("Voice prompts off.")
+            }
+        }
     }
 
     /** Aktiv ljudkälla enligt högtalaren (05 01) — kan vara en annan telefon. null om den inte svarar eller svarar med fel. */

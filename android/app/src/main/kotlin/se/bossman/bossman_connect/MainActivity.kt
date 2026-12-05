@@ -275,11 +275,23 @@ class MainActivity : FlutterActivity() {
                     }
                     onSession(result) { s -> cmds.forEach { s.sendRaw(it) }; true }
                 }
-                "disconnect" -> {
+                // Ingen "disconnected"-händelse härifrån: Flutter ska inte återansluta automatiskt.
+                "disconnectAll" -> {
                     linkedPartner = null
                     lostPartner = null
                     io.execute {
-                        session?.close(); session = null; sessionAddress = null
+                        val s = session
+                        val host = sessionAddress
+                        session = null; sessionAddress = null
+                        val partners = try {
+                            if (s != null) disconnectAll(s) else emptyList()
+                        } catch (e: Exception) {
+                            log("Disconnect stopped: ${e.message ?: e.javaClass.simpleName} – dropping the sound from the phone's side.")
+                            emptyList()
+                        } finally {
+                            s?.close()
+                        }
+                        releaseAudio(listOfNotNull(host) + partners)
                         mainHandler.post { result.success(null) }
                     }
                 }
@@ -430,7 +442,7 @@ class MainActivity : FlutterActivity() {
 
     /**
      * Försök starta telefonens ljud (A2DP) mot högtalaren, som Bose Connect gör (br4: telefonen öppnar A2DP
-     * före Bose-kanalen). Dolt API (BluetoothA2dp.connect) — kan nekas. Utfallet loggas; OPEN BLUETOOTH finns
+     * före Bose-kanalen). Dolt API (BluetoothA2dp.connect) — kan nekas. Utfallet loggas; "No audio"-pillen (öppnar Bluetooth-inställningarna) finns
      * kvar som reserv.
      */
     private fun tryConnectAudio(device: BluetoothDevice) {
@@ -481,7 +493,7 @@ class MainActivity : FlutterActivity() {
         if (!auto) lostPartner = null
         io.execute {
             session?.close(); session = null; sessionAddress = null
-            // Tillbaka i bygge 23 (Niklas 2026-12-01): utan den måste ljudet kopplas via OPEN BLUETOOTH.
+            // Tillbaka i bygge 23 (Niklas 2026-12-01): utan den måste ljudet kopplas i Bluetooth-inställningarna.
             // Fälttest 14:12 samma dag: telefonen fick ljudet 8 s efter anropet och musiken startade.
             if (audioConnected(device) != true) tryConnectAudio(device)
             val s = openSession(device)
@@ -498,7 +510,10 @@ class MainActivity : FlutterActivity() {
             attach(s)
             sessionAddress = address
             val status: Map<String, Any?> = try {
-                if (!auto) clearOnConnect(s)
+                if (!auto) {
+                    clearOnConnect(s)
+                    s.quietPrompts()
+                }
                 val st = statusOf(s)
                 val charging = s.charger()
                 s.requestPlayback()
@@ -863,7 +878,78 @@ class MainActivity : FlutterActivity() {
 
     private fun unlink(s: BoseSession, partnerAddress: String?): Boolean {
         val partner = parseAddress(partnerAddress) ?: return false.also { log("Pick a partner speaker first.") }
-        return s.unlink(partner)
+        if (!s.unlink(partner)) return false
+        s.quietPrompts()
+        return true
+    }
+
+    /**
+     * DISCONNECT ALL (Niklas 2026-12-05): avsluta party och släpp allt från värden, den här telefonen sist — som
+     * Bose Connects Disconnect (br4: 04 02 <partner>, sedan 04 02 <telefon>). Under party skrivs röstmeddelanden
+     * av FÖRE unlink: otestat om det tystar "party mode disconnected", men en tappad party spelar ingen roll här.
+     * Returnerar adresserna som telefonens ljud ska släppas från efteråt (partnern kan ta telefonen själv,
+     * sågs 2026-11-29).
+     */
+    private fun disconnectAll(s: BoseSession): List<String> {
+        log("Disconnecting everything …")
+        val paired = try { s.paired() } catch (e: NoAnswer) { log("Couldn't list the speaker's devices – continuing."); null }
+        val phone = findPhone(s, paired)
+        val partners = paired.orEmpty().filter { it.connected && it.speaker }
+        if (partners.isNotEmpty()) {
+            log("Voice prompts off before unlinking (test: does it silence \"party mode disconnected\"?) …")
+            s.setPrompts(0x01)
+            for (p in partners) {
+                log("Ending the party with ${p.name} …")
+                s.unlink(p.address)
+            }
+        }
+        s.quietPrompts()
+        // Andra telefoner först: när den här telefonen släpps stänger högtalaren oftast kanalen.
+        for (d in paired.orEmpty()) {
+            if (!d.connected || d.speaker || !d.known || (phone != null && d.address.contentEquals(phone.address))) continue
+            log("Disconnecting ${d.name} …")
+            s.disconnectDevice(d.address)
+        }
+        if (phone != null) {
+            log("Releasing your phone from the speaker …")
+            try {
+                s.disconnectDevice(phone.address)
+            } catch (e: Exception) {
+                log("The speaker closed the channel (${e.message ?: e.javaClass.simpleName}) – expected.")
+            }
+        } else {
+            log("Not sure which entry is this phone – asking Android to drop the sound instead.")
+        }
+        return partners.map { it.address.toAddress() }
+    }
+
+    /**
+     * Släpper telefonens ljud (A2DP) mot [addresses] från telefonens sida, via dolt API (BluetoothA2dp.disconnect,
+     * kan nekas). Bevakar i 8 s, eftersom partnern kan ta telefonen några sekunder efter att värden släppt den.
+     */
+    @SuppressLint("MissingPermission")
+    private fun releaseAudio(addresses: List<String>) {
+        val proxy = a2dp ?: return log("Audio: Android's audio service isn't ready – can't check the sound.")
+        val devices = addresses.distinct().mapNotNull { a -> try { adapter()?.getRemoteDevice(a) } catch (_: Exception) { null } }
+        val asked = mutableSetOf<String>()
+        val end = System.currentTimeMillis() + 8000
+        while (System.currentTimeMillis() < end) {
+            for (d in devices) {
+                if (audioConnected(d) != true || !asked.add(d.address)) continue
+                try {
+                    val ok = proxy.javaClass.getMethod("disconnect", BluetoothDevice::class.java).invoke(proxy, d) as? Boolean
+                    log(if (ok == true) "Audio: asked Android to drop the sound to ${d.address} …" else "Audio: Android declined to drop the sound to ${d.address}.")
+                } catch (e: java.lang.reflect.InvocationTargetException) {
+                    val c = e.targetException
+                    log("Audio: dropping the sound not allowed (${c.javaClass.simpleName}: ${c.message ?: ""}).")
+                } catch (e: Exception) {
+                    log("Audio: dropping the sound not available (${e.javaClass.simpleName}).")
+                }
+            }
+            Thread.sleep(500)
+        }
+        val still = devices.filter { audioConnected(it) == true }
+        log(if (still.isEmpty()) "All disconnected ✔" else "Sound still connected to ${still.joinToString { it.address }} – disconnect it in Bluetooth settings.")
     }
 
     /**
@@ -902,11 +988,12 @@ class MainActivity : FlutterActivity() {
             val step = p.awaitDeviceStep(phone.address, 0x07, 20000)
             log(
                 when {
-                    step == null -> "The new host didn't connect your phone – tap OPEN BLUETOOTH and connect it there."
+                    step == null -> "The new host didn't connect your phone – tap No audio and connect it there."
                     step >= 0x07 -> "Your phone is connected to the new host."
                     else -> "The new host is still connecting your phone (step $step)."
                 }
             )
+            p.quietPrompts()
             val st = statusOf(p)
             p.requestPlayback()
             st + ("audio" to audioConnected(device))

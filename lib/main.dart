@@ -125,7 +125,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String? _nowPlaying; // "titel · artist" från högtalaren (05 06), null = inget känt
   int? _volume; // högtalarens volym i % (05 05), null = inget känt
   Connection? _conn;
-  String? _busy; // 'connect' | 'party' | 'relink' | 'unlink' | 'swap' | 'send'
+  String? _busy; // 'connect' | 'party' | 'relink' | 'unlink' | 'swap' | 'send' | 'disconnect'
   bool _showDetails = false;
   Timer? _batteryPoll;
   int _autoReconnects = 0; // automatiska återanslutningar i rad (nollas när användaren trycker CONNECT)
@@ -566,12 +566,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _disconnect() async {
+  /// DISCONNECT ALL (Niklas 2026-12-05): party, högtalaren och telefonens ljud. Ingen automatisk återanslutning.
+  Future<void> _disconnectAll() async {
+    if (_busy != null) return;
     _batteryPoll?.cancel();
-    await _bose.invokeMethod('disconnect');
-    if (mounted) setState(() => _conn = null);
-    // Appen kan inte koppla ner A2DP (Android tillåter det inte); bara kontrollkanalen stängs.
-    _addLog('Control channel closed. Audio is not affected – stop it in Bluetooth settings.');
+    setState(() => _busy = 'disconnect');
+    try {
+      await _bose.invokeMethod('disconnectAll');
+    } on PlatformException catch (e) {
+      _addLog(e.message ?? e.code);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = null;
+          _conn = null;
+          _nowPlaying = null;
+          _volume = null;
+          _resetClock();
+        });
+      }
+    }
   }
 
   Future<void> _pollBattery() async {
@@ -1003,9 +1017,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         runSpacing: 6,
                         children: [
                           if (c.bose) const _StatusPill(label: 'Control', color: _ok),
+                          // Utan ljud är pillen en genväg till Bluetooth-inställningarna (Android låter inte
+                          // appar slå på ljudanslutningen). Ersätter hjälptext + OPEN BLUETOOTH (appen krympte).
                           _StatusPill(
                             label: switch (c.audio) { true => 'Audio', false => 'No audio', null => 'Audio ?' },
                             color: switch (c.audio) { true => _ok, false => _warn, null => _muted },
+                            onTap: c.audio == true ? null : _openBluetooth,
                           ),
                         ],
                       ),
@@ -1014,9 +1031,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
                 if (c.bose)
                   IconButton(
-                    tooltip: 'Close control channel (audio keeps playing)',
-                    icon: const Icon(Icons.link_off_rounded, color: _muted),
-                    onPressed: _busy != null ? null : _disconnect,
+                    tooltip: 'Disconnect everything (party, speaker and sound)',
+                    icon: _busy == 'disconnect'
+                        ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.link_off_rounded, color: _muted),
+                    onPressed: _busy != null ? null : _disconnectAll,
                   ),
               ],
             )
@@ -1037,26 +1056,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     style: const TextStyle(fontWeight: FontWeight.w700, letterSpacing: 1.2)),
               ),
             ),
-          // Android låter inte appar slå på ljudanslutningen — genväg till inställningarna i stället.
-          if (c != null && c.address == _selected && c.audio != true) ...[
-            const SizedBox(height: 12),
-            const Text("Your phone's sound isn't going to this speaker yet. Connect it in Bluetooth settings.",
-                style: TextStyle(color: _muted, fontSize: 13)),
-            const SizedBox(height: 8),
-            SizedBox(
-              height: 44,
-              child: OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: _teal,
-                  side: BorderSide(color: _teal.withValues(alpha: 0.4)),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                ),
-                onPressed: _openBluetooth,
-                icon: const Icon(Icons.settings_bluetooth_rounded, size: 20),
-                label: const Text('OPEN BLUETOOTH', style: TextStyle(fontWeight: FontWeight.w700, letterSpacing: 1.2)),
-              ),
-            ),
-          ],
         ],
       ),
     );
@@ -1398,13 +1397,16 @@ class _BatteryChip extends StatelessWidget {
 }
 
 class _StatusPill extends StatelessWidget {
-  const _StatusPill({required this.label, required this.color});
+  const _StatusPill({required this.label, required this.color, this.onTap});
   final String label;
   final Color color;
 
+  /// Tryckbar pill: visar en liten pil så att det syns att den går att trycka på.
+  final VoidCallback? onTap;
+
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final pill = Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.12),
@@ -1417,9 +1419,15 @@ class _StatusPill extends StatelessWidget {
           Container(width: 6, height: 6, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
           const SizedBox(width: 6),
           Text(label, style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600)),
+          if (onTap != null) ...[
+            const SizedBox(width: 2),
+            Icon(Icons.chevron_right_rounded, size: 14, color: color),
+          ],
         ],
       ),
     );
+    if (onTap == null) return pill;
+    return GestureDetector(behavior: HitTestBehavior.opaque, onTap: onTap, child: pill);
   }
 }
 
