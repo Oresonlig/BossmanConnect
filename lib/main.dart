@@ -125,7 +125,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String? _nowPlaying; // "titel · artist" från högtalaren (05 06), null = inget känt
   int? _volume; // högtalarens volym i % (05 05), null = inget känt
   Connection? _conn;
-  String? _busy; // 'connect' | 'party' | 'relink' | 'unlink' | 'swap' | 'send' | 'disconnect'
+  String? _busy; // 'connect' | 'party' | 'relink' | 'unlink' | 'swap' | 'mode' | 'send' | 'disconnect'
+  bool _stereo = false; // ljudläge under party (04 0B): false = party (samma ljud), true = stereo
   bool _showDetails = false;
   Timer? _batteryPoll;
   int _autoReconnects = 0; // automatiska återanslutningar i rad (nollas när användaren trycker CONNECT)
@@ -181,6 +182,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               _nowPlaying = text;
             });
           }
+        case 'audioMode':
+          if (mounted) setState(() => _stereo = call.arguments as bool);
         case 'playState':
           final m = Map<String, Object?>.from(call.arguments as Map);
           if (mounted) {
@@ -636,6 +639,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final what = method == 'party' ? 'Party mode' : 'Unlink';
       _addLog(ok ? '$what ✔' : (_aborting ? '$what aborted' : '$what failed ✘'));
       final c = _conn;
+      // En ny länk startar alltid i party-läge; efter unlink finns inget läge.
+      if (ok && mounted) setState(() => _stereo = false);
       if (ok && c != null && mounted) {
         // Markera direkt i stället för att fråga högtalaren: den är upptagen strax efter en
         // länkning, och en statusfråga då fällde förr hela sessionen (fälttest 2026-11-26).
@@ -657,6 +662,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _aborting = false;
         });
       }
+    }
+  }
+
+  /// STEREO/PARTY (Niklas 2026-12-05): växlar ljudläget medan partnern är länkad. Högtalaren ropar ut läget.
+  Future<void> _toggleAudioMode() async {
+    if (_conn == null || _busy != null) return;
+    final stereo = !_stereo;
+    setState(() => _busy = 'mode');
+    try {
+      final ok = await _bose.invokeMethod<bool>('audioMode', {'stereo': stereo}) ?? false;
+      if (ok && mounted) setState(() => _stereo = stereo);
+      _addLog(ok ? (stereo ? 'Stereo ✔' : 'Party sound ✔') : 'Audio mode change failed ✘');
+    } on PlatformException catch (e) {
+      _addLog(e.message ?? e.code);
+    } finally {
+      if (mounted) setState(() => _busy = null);
     }
   }
 
@@ -1069,6 +1090,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final partying = _busy == 'party' || _busy == 'relink';
     final unlinking = _busy == 'unlink';
     final swapping = _busy == 'swap';
+    final switching = _busy == 'mode';
     return _panel(
       title: 'PARTY MODE',
       trailing: _StatusPill(
@@ -1112,8 +1134,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               label: Text(_aborting ? 'ABORTING …' : 'ABORT', style: const TextStyle(letterSpacing: 1.2)),
             )
           else
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+            // Wrap: med tre knappar på en smal skärm hamnar den sista på en egen rad i stället för att flöda över.
+            Wrap(
+              alignment: WrapAlignment.center,
               children: [
                 TextButton.icon(
                   style: TextButton.styleFrom(foregroundColor: _muted),
@@ -1132,6 +1155,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.swap_horiz_rounded, size: 18),
                     label: Text(swapping ? 'SWAPPING …' : 'SWAP HOST', style: const TextStyle(letterSpacing: 1.2)),
+                  ),
+                // Ljudläge: knappen visar läget man byter TILL.
+                if (linkedPartner != null && linkedPartner.address == _partner)
+                  TextButton.icon(
+                    style: TextButton.styleFrom(foregroundColor: _muted),
+                    onPressed: _busy != null ? null : _toggleAudioMode,
+                    icon: switching
+                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                        : Icon(_stereo ? Icons.speaker_group_rounded : Icons.surround_sound_rounded, size: 18),
+                    label: Text(switching ? 'SWITCHING …' : (_stereo ? 'PARTY' : 'STEREO'),
+                        style: const TextStyle(letterSpacing: 1.2)),
                   ),
               ],
             ),

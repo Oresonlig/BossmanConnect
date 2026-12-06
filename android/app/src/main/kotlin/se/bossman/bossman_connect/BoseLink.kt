@@ -27,8 +27,9 @@ internal fun parseAddress(s: String?): ByteArray? {
  * Högtalaren säger ingenting förrän telefonen skickar något.
  *
  * Från andras avlyssning av närbesläktade modeller (EJ provat på Revolve+, används inte av appen än):
- *   04 01 05 07 00 <adr>  anslut en parad källa      05 05 02 01 <nivå>  sätt volym
- *   04 0b 02 01 <01 party | 02 stereo>               01 04 02 01 <min>   auto-avstängning
+ *   04 01 05 07 00 <adr>  anslut en parad källa      01 04 02 01 <min>   auto-avstängning
+ *   (05 05 02 01 <nivå> sätt volym och 04 0b 02 01 <01 party | 02 stereo> är provade och fungerar 2026-12-03/05;
+ *   04 0b används av STEREO/PARTY-knappen, [BoseSession.setAudioMode])
  *
  * Observerat:
  *   00 01  firmware            → 00 01 03 05 "1.0.4"   (00 05 = "3.1.1", 00 07 = serienummer, 00 03 = 40 11 03 modell/färg)
@@ -368,12 +369,16 @@ class BoseSession internal constructor(
         if (res.op == BoseProtocol.OP_ERROR) { log("Speaker refused the link command."); return false }
         // 2–6 s efter RESULT i Bose Connects logg.
         log("Waiting for the partner speaker to connect …")
+        // ERROR efter PROCESSING (04 01 04 07 <kod> <partner>) = länken misslyckades. Fälttest 2026-12-05: 0D kom
+        // direkt men appen väntade 25 s.
         val ok = awaitUnlessAborted(25000, aborted) {
-            it.block == 0x04 && it.func == 0x01 && it.op == BoseProtocol.OP_RESULT && it.payload.size >= 7 &&
-                it.startsWithAddress(partner) && it.payload[6].toInt() == 0x01
+            (it.block == 0x04 && it.func == 0x01 && it.op == BoseProtocol.OP_ERROR) ||
+                (it.block == 0x04 && it.func == 0x01 && it.op == BoseProtocol.OP_RESULT && it.payload.size >= 7 &&
+                    it.startsWithAddress(partner) && it.payload[6].toInt() == 0x01)
         }
         if (ok == null && aborted()) return abortLink(partner)
         if (ok == null) { log("Partner never confirmed the connection."); return false }
+        if (ok.op == BoseProtocol.OP_ERROR) { log("The link failed: $ok"); return false }
         log("Partner connected – waiting for its sound …")
         // Steg 05 = partnerns ljud. Fälttest 2026-12-02: när party höll kom 05 inom 0,2–3 s; när Ninja släppte
         // allt 5–10 s senare kom 05 aldrig. Steg 01 räcker alltså inte som "klart".
@@ -389,6 +394,18 @@ class BoseSession internal constructor(
             true -> { log("No sound step from the partner, but it is still linked – keeping it."); true }
             null -> { log("No sound step from the partner and the speaker is busy – keeping the link."); true }
         }
+    }
+
+    /**
+     * Ljudläge under party: 04 0B 02 01 <01 party | 02 stereo> (Niklas bekräftade båda 2026-12-05; högtalaren
+     * ropar ut läget). true = högtalaren svarade utan fel.
+     */
+    fun setAudioMode(stereo: Boolean): Boolean {
+        send(0x04, 0x0B, 0x02, 0x01, if (stereo) 0x02 else 0x01)
+        val f = reader.await(3000) { it.isReply(0x04, 0x0B) }
+        if (f == null) { log("No answer to the audio mode command."); return false }
+        if (f.op == BoseProtocol.OP_ERROR) { log("Speaker refused the audio mode command."); return false }
+        return true
     }
 
     private fun awaitUnlessAborted(millis: Long, aborted: () -> Boolean, match: (Frame) -> Boolean): Frame? {

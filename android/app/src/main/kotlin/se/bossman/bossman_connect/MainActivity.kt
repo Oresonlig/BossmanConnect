@@ -50,6 +50,9 @@ class MainActivity : FlutterActivity() {
     @Volatile private var session: BoseSession? = null
     private var sessionAddress: String? = null
 
+    /** Senaste spelläge från högtalaren (05 04: 00 stopp, 01 spelar, 02 paus), -1 = okänt. */
+    @Volatile private var speakerPlayState = -1
+
     /**
      * Högtalaren skickar låtbyten m.m. själv, men de lästes förr bara vid nästa anrop (batteri var 60:e s).
      * Var 3:e s läses det som väntar (bara läsning, inga kommandon). Hoppar över om förra läsningen inte körts.
@@ -265,6 +268,10 @@ class MainActivity : FlutterActivity() {
                     linkedPartner = null
                     lostPartner = null
                     onSession(result) { s -> linkedPartner = null; swap(s, call.argument<String>("partner")) }
+                }
+                "audioMode" -> {
+                    val stereo = call.argument<Boolean>("stereo") ?: false
+                    onSession(result) { s -> s.setAudioMode(stereo) }
                 }
                 "sendRaw" -> {
                     val cmds = try {
@@ -542,6 +549,7 @@ class MainActivity : FlutterActivity() {
     /** Lyssnar på det högtalaren skickar själv (volym, laddare, låtinfo, tappad partner) och läser var 3:e s. */
     private fun attach(s: BoseSession) {
         val nowPlaying = NowPlaying()
+        speakerPlayState = -1 // ett gammalt "spelar" från förra högtalaren får inte starta musiken efter party
         s.listen { f ->
             // 05 05 03 02 <max> <nivå> = volym (bekräftat 2026-11-28 med högtalarens knappar: max 0x64).
             if (f.block == 0x05 && f.func == 0x05 && f.op == BoseProtocol.OP_STATUS && f.payload.size >= 2) {
@@ -559,7 +567,13 @@ class MainActivity : FlutterActivity() {
             if (f.block == 0x05 && f.func == 0x04 && f.op == BoseProtocol.OP_STATUS && f.payload.size >= 3) {
                 val state = f.payload[0].toInt() and 0xFF
                 val pos = ((f.payload[1].toInt() and 0xFF) shl 8) or (f.payload[2].toInt() and 0xFF)
+                speakerPlayState = state
                 mainHandler.post { channel.invokeMethod("playState", mapOf("state" to state, "position" to pos)) }
+            }
+            // 04 0B 03 01 <01 party | 02 stereo> — svar på STEREO/PARTY, kommer också själv efter en länk.
+            if (f.block == 0x04 && f.func == 0x0B && f.op == BoseProtocol.OP_STATUS && f.payload.isNotEmpty()) {
+                val stereo = (f.payload[0].toInt() and 0xFF) == 0x02
+                mainHandler.post { channel.invokeMethod("audioMode", stereo) }
             }
             nowPlaying.feed(f)?.let { (title, artist, album) ->
                 // Ingen GET 05 04 här (bort i bygge 26): Bose Connect skickar den aldrig, den kunde gå mitt i en
@@ -777,12 +791,21 @@ class MainActivity : FlutterActivity() {
      * roll till central på telefonlänken. Android spärrar det bytet så länge ljud strömmar och släpper spärren
      * först när strömmen stängts, ca 3 s efter paus. I br3 startade strömmen 140 ms efter partnerns steg 01,
      * mitt i bytet, och hela telefonlänken dog. Returnerar true om appen pausade (då startar den också igen).
+     *
+     * PAUSE skickas ALLTID (bygge 29): fälttest 2026-12-05 sa Android att inget spelade (isMusicActive false),
+     * högtalaren pausade då själv och startade spelaren 0,9 s efter partnerns steg 05 → tapp. Att musiken spelade
+     * avgörs därför också av högtalarens eget spelläge (05 04 = 01).
      */
     private fun pauseMusic(s: BoseSession): Boolean {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (!am.isMusicActive) return false
-        log("Pausing the music while the speakers link …")
+        val playing = am.isMusicActive || speakerPlayState == 0x01
         mediaKey(am, KeyEvent.KEYCODE_MEDIA_PAUSE)
+        if (!playing) {
+            log("Sent PAUSE to the player (nothing seemed to play) before linking.")
+            s.settle(1000)
+            return false
+        }
+        log("Pausing the music while the speakers link …")
         val end = System.currentTimeMillis() + 3000
         while (am.isMusicActive && System.currentTimeMillis() < end) s.settle(250)
         if (am.isMusicActive) { log("The player didn't pause – linking anyway."); return false }
@@ -861,6 +884,8 @@ class MainActivity : FlutterActivity() {
         if (p == null) { log("Couldn't reach the partner's control channel – linking anyway."); return }
         try {
             val list = try { p.paired() } catch (e: NoAnswer) { log("The partner didn't list its devices – linking anyway."); null }
+            // Tysta partnern (bygge 29): den är olänkad här (0x80 satt). Före släppet av telefonen, som kan stänga kanalen.
+            p.quietPrompts()
             if (list != null) {
                 makeRoom(p, "the partner", list, listOf(primary, phone.address))
                 if (phone.sure && list.any { it.connected && it.address.contentEquals(phone.address) }) {
