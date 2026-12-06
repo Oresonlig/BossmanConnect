@@ -94,7 +94,12 @@ jobs:
             gh release upload app-latest version.json --clobber
             git tag -f app-latest "${{ github.sha }}"
             git push -f origin app-latest
-            gh release edit app-latest --title "BossmanConnect 1.0.${{ github.run_number }}" --notes "$NOTES"
+            # CI #29: "release not found" direkt efter tagg-flytten (filerna var redan uppe). Försök igen.
+            for i in 1 2 3 4 5 6; do
+              if gh release edit app-latest --title "BossmanConnect 1.0.${{ github.run_number }}" --notes "$NOTES"; then break; fi
+              if [ "$i" = 6 ]; then exit 1; fi
+              echo "release edit failed, retrying in 5 s ($i)"; sleep 5
+            done
           else
             gh release create app-latest bossmanconnect.apk version.json --latest --target "${{ github.sha }}" \
               --title "BossmanConnect 1.0.${{ github.run_number }}" --notes "$NOTES"
