@@ -1122,6 +1122,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           const SizedBox(height: 10),
           _PartyButton(
             busy: partying,
+            active: linkedPartner != null,
             onPressed: _partner == null || _busy != null ? null : () => _partyAction('party'),
           ),
           const SizedBox(height: 2),
@@ -1466,29 +1467,59 @@ class _StatusPill extends StatelessWidget {
 }
 
 /// Stor party-knapp med gradient. Mättad men inte skrikig (Niklas tyckte den gamla var för ljus).
+/// Visar om ett party är aktivt (Niklas 2026-12-06). Inget party = dämpad gradient utan glöd;
+/// aktivt = full gradient, "PARTY ON" och en långsamt pulserande glöd (samma puls som laddningen).
 class _PartyButton extends StatelessWidget {
-  const _PartyButton({required this.busy, required this.onPressed});
+  const _PartyButton({required this.busy, required this.active, required this.onPressed});
   final bool busy;
+  final bool active;
   final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {
     final enabled = onPressed != null;
+    final lit = active || busy;
+    final radius = BorderRadius.circular(20);
     return Opacity(
       opacity: enabled || busy ? 1 : 0.45,
-      child: DecoratedBox(
+      child: Stack(
+        children: [
+          if (active)
+            Positioned.fill(
+              child: _Pulse(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: radius,
+                    boxShadow: [
+                      BoxShadow(color: _partyA.withValues(alpha: 0.55), blurRadius: 26, spreadRadius: 2),
+                      BoxShadow(color: _partyB.withValues(alpha: 0.55), blurRadius: 26, spreadRadius: 2),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          _face(lit, radius),
+        ],
+      ),
+    );
+  }
+
+  Widget _face(bool lit, BorderRadius radius) {
+    return DecoratedBox(
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: radius,
           gradient: LinearGradient(colors: [
-            _partyA.withValues(alpha: 0.85),
-            _partyB.withValues(alpha: 0.85),
+            _partyA.withValues(alpha: lit ? 0.95 : 0.45),
+            _partyB.withValues(alpha: lit ? 0.95 : 0.45),
           ]),
-          boxShadow: [BoxShadow(color: _partyB.withValues(alpha: 0.25), blurRadius: 20, offset: const Offset(0, 6))],
+          boxShadow: lit
+              ? null
+              : [BoxShadow(color: _partyB.withValues(alpha: 0.12), blurRadius: 16, offset: const Offset(0, 6))],
         ),
         child: Material(
           type: MaterialType.transparency,
           child: InkWell(
-            borderRadius: BorderRadius.circular(20),
+            borderRadius: radius,
             onTap: onPressed,
             child: SizedBox(
               height: 64,
@@ -1507,13 +1538,13 @@ class _PartyButton extends StatelessWidget {
                                   fontSize: 20, fontWeight: FontWeight.w800, letterSpacing: 2, color: Colors.white)),
                         ],
                       )
-                    : const Row(
+                    : Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.celebration_rounded, color: Colors.white),
-                          SizedBox(width: 12),
-                          Text('PARTY',
-                              style: TextStyle(
+                          Icon(active ? Icons.check_circle_rounded : Icons.celebration_rounded, color: Colors.white),
+                          const SizedBox(width: 12),
+                          Text(active ? 'PARTY ON' : 'PARTY',
+                              style: const TextStyle(
                                   fontSize: 22, fontWeight: FontWeight.w800, letterSpacing: 3, color: Colors.white)),
                         ],
                       ),
@@ -1521,7 +1552,6 @@ class _PartyButton extends StatelessWidget {
             ),
           ),
         ),
-      ),
     );
   }
 }
