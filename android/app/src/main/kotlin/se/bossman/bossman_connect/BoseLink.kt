@@ -27,9 +27,10 @@ internal fun parseAddress(s: String?): ByteArray? {
  * Högtalaren säger ingenting förrän telefonen skickar något.
  *
  * Från andras avlyssning av närbesläktade modeller (EJ provat på Revolve+, används inte av appen än):
- *   04 01 05 07 00 <adr>  anslut en parad källa      01 04 02 01 <min>   auto-avstängning
- *   (05 05 02 01 <nivå> sätt volym och 04 0b 02 01 <01 party | 02 stereo> är provade och fungerar 2026-12-03/05;
- *   04 0b används av STEREO/PARTY-knappen, [BoseSession.setAudioMode])
+ *   01 04 02 01 <min>   auto-avstängning
+ *   (Provade och fungerar: 05 05 02 01 <nivå> sätt volym 2026-12-03; 04 0b 02 01 <01 party | 02 stereo> 2026-12-05,
+ *   [BoseSession.setAudioMode]; 04 01 05 07 00 <adr> anslut en parad källa 2026-12-06, [BoseSession.connectSource];
+ *   05 03 05 01 01 play 2026-12-06)
  *
  * Observerat:
  *   00 01  firmware            → 00 01 03 05 "1.0.4"   (00 05 = "3.1.1", 00 07 = serienummer, 00 03 = 40 11 03 modell/färg)
@@ -229,6 +230,14 @@ class BoseSession internal constructor(
 
     val isOpen: Boolean get() = socket.isConnected
 
+    /**
+     * När appen senast skickade något. Högtalaren stänger kanalen efter 20 min utan kommandon (natten 2026-12-06:
+     * Lantern bröt exakt 20 min efter senaste kommandot, fyra gånger i rad) → MainActivity skickar en tyst
+     * batterifråga när det gått för länge.
+     */
+    @Volatile var lastSent = System.currentTimeMillis()
+        private set
+
     private fun send(vararg bytes: Int) = send(false, *bytes)
 
     private fun send(quiet: Boolean, vararg bytes: Int) {
@@ -236,6 +245,7 @@ class BoseSession internal constructor(
         if (!quiet) log("→ ${b.toHex()}")
         out.write(b)
         out.flush()
+        lastSent = System.currentTimeMillis()
     }
 
     private fun ByteArray.ints() = map { it.toInt() and 0xFF }.toIntArray()
@@ -448,6 +458,19 @@ class BoseSession internal constructor(
         return true
     }
 
+    /**
+     * Ber högtalaren ansluta en parad källa själv: 04 01 05 07 00 <adr> (provat 2026-12-06 i Raw commands: Ninja
+     * svarade 04 01 07 06 <adr> och anslöt S21 med steg 01/05/07 efter 6 s). Returnerar true när steg 07 kommit.
+     */
+    fun connectSource(device: ByteArray): Boolean {
+        reader.deviceSteps.remove(device.toAddress()) // ett gammalt 07 från tidigare på kanalen gäller inte
+        send(0x04, 0x01, BoseProtocol.OP_START, 0x07, 0x00, *device.ints())
+        val res = reader.await(3000) { it.isReply(0x04, 0x01) }
+        if (res == null) { log("No answer to the connect request."); return false }
+        if (res.op == BoseProtocol.OP_ERROR) { log("Speaker refused to connect the phone: $res"); return false }
+        return (awaitDeviceStep(device, 0x07, 12000) ?: -1) >= 0x07
+    }
+
     /** Senaste kända anslutningssteg för [device] (01/05/07), null = inget sett på den här kanalen. */
     fun deviceStep(device: ByteArray): Int? = reader.deviceSteps[device.toAddress()]
 
@@ -468,6 +491,7 @@ class BoseSession internal constructor(
         log("→ ${cmd.toHex()}")
         out.write(cmd)
         out.flush()
+        lastSent = System.currentTimeMillis()
         reader.await(900) { false }
     }
 

@@ -66,7 +66,13 @@ class MainActivity : FlutterActivity() {
                 try {
                     io.execute {
                         try {
-                            session?.pump()
+                            val s = session
+                            s?.pump()
+                            // Keepalive: högtalaren stänger kanalen efter 20 min utan kommandon, och Flutters
+                            // minutfråga stannar när appen ligger i bakgrunden (natten 2026-12-06).
+                            if (s != null && System.currentTimeMillis() - s.lastSent > KEEPALIVE_MS) {
+                                if (s.battery(quiet = true) == null) log("Keepalive: no answer from the speaker.")
+                            }
                         } catch (e: Exception) {
                             closeAfterError(e)
                         } finally {
@@ -522,6 +528,8 @@ class MainActivity : FlutterActivity() {
                     s.quietPrompts()
                 }
                 val st = statusOf(s)
+                // Android anslöt inte ljudet → be högtalaren ansluta telefonen själv (bygge 30, provat 2026-12-06).
+                if (audioConnected(device) == false) speakerConnectsPhone(s)
                 val charging = s.charger()
                 s.requestPlayback()
                 // Kanalen bröts mitt i en party och partnern är inte länkad längre → länka om (räknas mot RELINK_MAX).
@@ -544,6 +552,14 @@ class MainActivity : FlutterActivity() {
             }
             mainHandler.post { result.success(status + ("audio" to audioConnected(device))) }
         }
+    }
+
+    /** Bara med säker telefonadress (namnmatchad): 05 01 kan vara en annan telefon som spelat senast. */
+    private fun speakerConnectsPhone(s: BoseSession) {
+        val phone = findPhone(s, null)
+        if (phone == null || !phone.sure) { log("Audio: not sure which entry is this phone – not asking the speaker."); return }
+        log("Audio: asking the speaker to connect this phone's sound …")
+        log(if (s.connectSource(phone.address)) "Audio: the speaker connected the phone." else "Audio: the speaker didn't connect the phone.")
     }
 
     /** Lyssnar på det högtalaren skickar själv (volym, laddare, låtinfo, tappad partner) och läser var 3:e s. */
@@ -1042,6 +1058,7 @@ class MainActivity : FlutterActivity() {
 
         /** Paus → stängd ljudström tog ca 3 s i br3 (AVDTP SUSPEND); en sekunds marginal. */
         private const val STREAM_CLOSE_MS = 4000
+        private const val KEEPALIVE_MS = 5 * 60 * 1000L
     }
 }
 
