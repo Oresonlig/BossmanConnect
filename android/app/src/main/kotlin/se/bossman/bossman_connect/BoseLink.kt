@@ -381,14 +381,21 @@ class BoseSession internal constructor(
         log("Waiting for the partner speaker to connect …")
         // ERROR efter PROCESSING (04 01 04 07 <kod> <partner>) = länken misslyckades. Fälttest 2026-12-05: 0D kom
         // direkt men appen väntade 25 s.
+        // Fälttest 2026-12-06 20:41: misslyckat UTAN ERROR-ram — högtalaren skickade 04 02 06 06 <partner> och
+        // 01 03 81 (0x80 = inte i party), och appen väntade 18 s i onödan. Båda räknas nu som misslyckat direkt.
         val ok = awaitUnlessAborted(25000, aborted) {
             (it.block == 0x04 && it.func == 0x01 && it.op == BoseProtocol.OP_ERROR) ||
                 (it.block == 0x04 && it.func == 0x01 && it.op == BoseProtocol.OP_RESULT && it.payload.size >= 7 &&
-                    it.startsWithAddress(partner) && it.payload[6].toInt() == 0x01)
+                    it.startsWithAddress(partner) && it.payload[6].toInt() == 0x01) ||
+                (it.block == 0x04 && it.func == 0x02 && it.op == BoseProtocol.OP_RESULT && it.startsWithAddress(partner)) ||
+                (it.block == 0x01 && it.func == 0x03 && it.op == BoseProtocol.OP_STATUS && it.payload.isNotEmpty() &&
+                    (it.payload[0].toInt() and 0x80) != 0)
         }
         if (ok == null && aborted()) return abortLink(partner)
         if (ok == null) { log("Partner never confirmed the connection."); return false }
         if (ok.op == BoseProtocol.OP_ERROR) { log("The link failed: $ok"); return false }
+        if (ok.block == 0x04 && ok.func == 0x02) { log("The speaker dropped the partner – the link failed."); return false }
+        if (ok.block == 0x01) { log("The speaker left party mode – the link failed."); return false }
         log("Partner connected – waiting for its sound …")
         // Steg 05 = partnerns ljud. Fälttest 2026-12-02: när party höll kom 05 inom 0,2–3 s; när Ninja släppte
         // allt 5–10 s senare kom 05 aldrig. Steg 01 räcker alltså inte som "klart".
@@ -445,17 +452,20 @@ class BoseSession internal constructor(
     /**
      * Kopplar bort en annan enhet (t.ex. en telefon) från högtalaren. Samma kommando som unlink (04 02).
      * Fälttest 2026-11-27: Ninja bekräftade bortkopplingen av en telefon med 04 02 06 <adr> 3 s efter RESULT.
+     * true = högtalaren bekräftade (04 02 06 06 <adr>). 2026-12-07 22:38 kom bara kvittot (07), aldrig 06 06,
+     * och Lantern tog tillbaka telefonen 16 min senare — ett kvitto räknas därför inte som klart.
      */
     fun disconnectDevice(address: ByteArray): Boolean {
         send(0x04, 0x02, BoseProtocol.OP_START, 0x06, *address.ints())
         val res = reader.await(8000) { it.isReply(0x04, 0x02) }
         if (res == null) { log("No answer to the disconnect command."); return false }
         if (res.op == BoseProtocol.OP_ERROR) { log("Speaker refused the disconnect command."); return false }
-        reader.await(5000) {
+        val done = reader.await(5000) {
             it.block == 0x04 && it.func == 0x02 && it.op == BoseProtocol.OP_RESULT && it.startsWithAddress(address)
-        }
+        } != null
         reader.await(1000) { false }
-        return true
+        if (!done) log("The speaker never confirmed the disconnect.")
+        return done
     }
 
     /**

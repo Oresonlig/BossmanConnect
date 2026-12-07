@@ -304,7 +304,12 @@ class MainActivity : FlutterActivity() {
                         } finally {
                             s?.close()
                         }
-                        releaseAudio(listOfNotNull(host) + partners)
+                        val released = listOfNotNull(host) + partners
+                        releaseAudio(released)
+                        if (released.isNotEmpty()) {
+                            ReconnectGuard.arm(this, released)
+                            log("Guard on for ${ReconnectGuard.MINUTES} min: if a speaker takes the phone back, the app drops it. CONNECT turns the guard off.")
+                        }
                         mainHandler.post { result.success(null) }
                     }
                 }
@@ -503,7 +508,10 @@ class MainActivity : FlutterActivity() {
             return
         }
         linkedPartner = null
-        if (!auto) lostPartner = null
+        if (!auto) {
+            lostPartner = null
+            if (ReconnectGuard.disarm(this)) log("Reconnect guard off.")
+        }
         io.execute {
             session?.close(); session = null; sessionAddress = null
             // Tillbaka i bygge 23 (Niklas 2026-12-01): utan den måste ljudet kopplas i Bluetooth-inställningarna.
@@ -870,7 +878,7 @@ class MainActivity : FlutterActivity() {
             if (!d.known) { log("${d.name} is connected to $speaker but didn't say what it is – leaving it alone."); continue }
             if (keepSpeakers && d.speaker) continue
             log("${d.name} is connected to $speaker – disconnecting it …")
-            if (!s.disconnectDevice(d.address)) log("Couldn't disconnect ${d.name} – continuing.")
+            if (!s.disconnectDevice(d.address)) log("${d.name} may still be connected – continuing.")
         }
     }
 
@@ -926,8 +934,8 @@ class MainActivity : FlutterActivity() {
 
     /**
      * DISCONNECT ALL (Niklas 2026-12-05): avsluta party och släpp allt från värden, den här telefonen sist — som
-     * Bose Connects Disconnect (br4: 04 02 <partner>, sedan 04 02 <telefon>). Under party skrivs röstmeddelanden
-     * av FÖRE unlink: otestat om det tystar "party mode disconnected", men en tappad party spelar ingen roll här.
+     * Bose Connects Disconnect (br4: 04 02 <partner>, sedan 04 02 <telefon>). Ingen VP-skrivning mitt i party
+     * (fälttest 2026-12-06 20:37: högtalaren svarade inte, kostade 2 s, meddelandet kom ändå).
      * Returnerar adresserna som telefonens ljud ska släppas från efteråt (partnern kan ta telefonen själv,
      * sågs 2026-11-29).
      */
@@ -937,8 +945,6 @@ class MainActivity : FlutterActivity() {
         val phone = findPhone(s, paired)
         val partners = paired.orEmpty().filter { it.connected && it.speaker }
         if (partners.isNotEmpty()) {
-            log("Voice prompts off before unlinking (test: does it silence \"party mode disconnected\"?) …")
-            s.setPrompts(0x01)
             for (p in partners) {
                 log("Ending the party with ${p.name} …")
                 s.unlink(p.address)
@@ -954,7 +960,7 @@ class MainActivity : FlutterActivity() {
         if (phone != null) {
             log("Releasing your phone from the speaker …")
             try {
-                s.disconnectDevice(phone.address)
+                if (!s.disconnectDevice(phone.address)) log("Dropping the sound from the phone's side instead.")
             } catch (e: Exception) {
                 log("The speaker closed the channel (${e.message ?: e.javaClass.simpleName}) – expected.")
             }
@@ -1059,6 +1065,123 @@ class MainActivity : FlutterActivity() {
         /** Paus → stängd ljudström tog ca 3 s i br3 (AVDTP SUSPEND); en sekunds marginal. */
         private const val STREAM_CLOSE_MS = 4000
         private const val KEEPALIVE_MS = 5 * 60 * 1000L
+    }
+}
+
+/**
+ * Vakt efter DISCONNECT ALL (Niklas 2026-12-07: Lantern blinkade blått och tog tillbaka telefonen 16 min senare).
+ * I [MINUTES] min efter DISCONNECT ALL: ansluter en av de släppta högtalarna till telefonen igen (ACL_CONNECTED,
+ * kommer även när appen är stängd) → släpp ljud (A2DP) och samtal (HFP) från telefonens sida, högst [MAX_DROPS]
+ * gånger. CONNECT i appen stänger av vakten. Vem som tar initiativet (telefonen eller högtalaren) är obevisat.
+ */
+object ReconnectGuard {
+    const val MINUTES = 30
+    private const val MAX_DROPS = 5
+    private const val PREFS = "bossman"
+
+    fun arm(context: Context, addresses: List<String>) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putLong("guardUntil", System.currentTimeMillis() + MINUTES * 60_000L)
+            .putString("guardDevices", addresses.joinToString(",") { it.uppercase() })
+            .putInt("guardDrops", 0)
+            .apply()
+    }
+
+    /** true om vakten var på. */
+    fun disarm(context: Context): Boolean {
+        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val was = p.getLong("guardUntil", 0L) > System.currentTimeMillis()
+        p.edit().remove("guardUntil").remove("guardDevices").remove("guardDrops").apply()
+        return was
+    }
+
+    /** Ska [address] släppas nu? Räknar upp antalet släpp. */
+    fun claim(context: Context, address: String): Boolean {
+        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (p.getLong("guardUntil", 0L) < System.currentTimeMillis()) return false
+        val devices = p.getString("guardDevices", "").orEmpty().split(',')
+        if (address.uppercase() !in devices) return false
+        val drops = p.getInt("guardDrops", 0)
+        if (drops >= MAX_DROPS) return false
+        p.edit().putInt("guardDrops", drops + 1).apply()
+        return true
+    }
+
+    /** Samma fil och format som appens logg (MainActivity.persist). */
+    @Synchronized
+    fun log(context: Context, msg: String) {
+        try {
+            val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+            File(context.filesDir, "bossman-log.txt").appendText("$stamp  $msg\n")
+        } catch (_: Exception) {
+            // Loggen får aldrig fälla något.
+        }
+    }
+}
+
+class GuardReceiver : BroadcastReceiver() {
+    @SuppressLint("MissingPermission")
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != BluetoothDevice.ACTION_ACL_CONNECTED) return
+        @Suppress("DEPRECATION")
+        val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+        val app = context.applicationContext
+        if (!ReconnectGuard.claim(app, device.address)) return
+        ReconnectGuard.log(app, "Guard: ${device.address} connected to the phone again – dropping it …")
+        val adapter = (app.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter ?: return
+        val pending = goAsync()
+        val handler = Handler(Looper.getMainLooper())
+        val proxies = mutableMapOf<Int, BluetoothProfile>()
+        var finished = false
+
+        fun drop(profile: Int, name: String) {
+            val proxy = proxies[profile] ?: return
+            try {
+                if (proxy.getConnectionState(device) == BluetoothProfile.STATE_DISCONNECTED) return
+                val ok = proxy.javaClass.getMethod("disconnect", BluetoothDevice::class.java).invoke(proxy, device) as? Boolean
+                ReconnectGuard.log(app, if (ok == true) "Guard: asked Android to drop $name." else "Guard: Android declined to drop $name.")
+            } catch (e: Exception) {
+                ReconnectGuard.log(app, "Guard: couldn't drop $name (${e.javaClass.simpleName}).")
+            }
+        }
+
+        fun finish() {
+            if (finished) return
+            finished = true
+            drop(BluetoothProfile.A2DP, "the sound")
+            drop(BluetoothProfile.HEADSET, "calls")
+            for ((profile, proxy) in proxies) try { adapter.closeProfileProxy(profile, proxy) } catch (_: Exception) {}
+            pending.finish()
+        }
+
+        val listener = object : BluetoothProfile.ServiceListener {
+            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) { proxies[profile] = proxy }
+            override fun onServiceDisconnected(profile: Int) { proxies.remove(profile) }
+        }
+        try {
+            adapter.getProfileProxy(app, listener, BluetoothProfile.A2DP)
+            adapter.getProfileProxy(app, listener, BluetoothProfile.HEADSET)
+        } catch (e: Exception) {
+            ReconnectGuard.log(app, "Guard: Android's Bluetooth services unavailable (${e.javaClass.simpleName}).")
+            pending.finish()
+            return
+        }
+        // ACL kommer före ljudet: vänta tills A2DP/HFP kopplats (högst 8 s), annars släpps inget.
+        val end = SystemClock.uptimeMillis() + 8000
+        handler.post(object : Runnable {
+            override fun run() {
+                if (finished) return
+                val up = proxies.values.any { p ->
+                    try { p.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED } catch (_: Exception) { false }
+                }
+                if ((up && proxies.size == 2) || SystemClock.uptimeMillis() >= end) {
+                    // Ge den andra profilen en sekund att komma upp, så att båda släpps i samma svep.
+                    handler.postDelayed({ finish() }, if (up) 1000 else 0)
+                    return
+                }
+                handler.postDelayed(this, 250)
+            }
+        })
     }
 }
 

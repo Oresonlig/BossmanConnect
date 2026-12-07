@@ -41,6 +41,15 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+        <!-- Vakt efter DISCONNECT ALL (ReconnectGuard i MainActivity.kt). ACL_CONNECTED är en skyddad
+             systemsändning och undantagen från spärren mot implicita broadcasts. -->
+        <receiver
+            android:name=".GuardReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+            </intent-filter>
+        </receiver>
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
