@@ -40,6 +40,10 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      # Appikonen (assets/icon.webp, konfig i pubspec.yaml) skriver över flutter creates standardikon.
+      - name: Generate launcher icon
+        run: dart run flutter_launcher_icons
+
       # Flutter kan inte köras lokalt här → analyze + test i CI är kompilatorkontrollen.
       - name: Analyze
         run: flutter analyze
