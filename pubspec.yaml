@@ -21,6 +21,8 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/icon.webp
 
 # Appikonen. CI kör `dart run flutter_launcher_icons` efter `flutter create`.
 # Adaptiv ikon: bilden som förgrund med 8 % inset, så att den mörka plattan fyller

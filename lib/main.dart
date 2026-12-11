@@ -848,15 +848,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final text = Theme.of(context).textTheme;
     return Row(
       children: [
+        // Appikonen (assets/icon.webp). Bilden har en svart kant runt plattan
+        // (plattan = ca 89 % av bilden), så den skalas upp 1,13 och klipps till plattans rundning.
         Container(
           width: 42,
           height: 42,
           decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            gradient: const LinearGradient(colors: [_partyA, _partyB]),
+            borderRadius: BorderRadius.circular(9),
             boxShadow: [BoxShadow(color: _partyA.withValues(alpha: 0.35), blurRadius: 16)],
           ),
-          child: const Icon(Icons.speaker_group_rounded, color: Colors.white),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(9),
+            child: Transform.scale(
+              scale: 1.13,
+              child: Image.asset('assets/icon.webp', fit: BoxFit.cover, cacheWidth: 192, filterQuality: FilterQuality.medium),
+            ),
+          ),
         ),
         const SizedBox(width: 14),
         Column(
