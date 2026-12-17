@@ -7,6 +7,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 internal fun ByteArray.toHex(): String = joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
 
@@ -33,7 +35,8 @@ internal fun parseAddress(s: String?): ByteArray? {
  *   05 03 05 01 01 play 2026-12-06)
  *
  * Observerat:
- *   00 01  firmware            → 00 01 03 05 "1.0.4"   (00 05 = "3.1.1", 00 07 = serienummer, 00 03 = 40 11 03 modell/färg)
+ *   00 01  protokollversion?   → 00 01 03 05 "1.0.4" på båda högtalarna
+ *   00 05  firmware            → 00 05 03 05 "3.1.1" (Ninja, br3/br4)   (00 07 = serienummer, 00 03 = 40 11 03 modell/färg)
  *   01 01  START = hämta allt i block 01 (01 02 namn "00 Ninja", 01 03, 01 04 = 05 okänt)
  *   01 03  läge: 81 = ingen party + voice prompts av, A1 = ingen party + på, 21 = PARTY (oavsett prompts).
  *          SET 01 03 02 01 <b utan 0x80> (br4: 21 på, 01 av). Appen stänger av dem bara utanför party
@@ -122,9 +125,18 @@ class Frame(val block: Int, val func: Int, val op: Int, val payload: ByteArray) 
             } else "")
 }
 
-/** Läser Bose-ramar ur strömmen; tål att flera ramar kommer i samma paket. */
+/**
+ * Läser Bose-ramar ur strömmen; tål att flera ramar kommer i samma paket.
+ *
+ * En egen tråd läser blockerande (bygge 35). Förr frågade appen input.available(), som svarar 0 både när
+ * högtalaren är tyst och när kanalen är död — ett avbrott syntes först vid nästa skrivning (fälttest
+ * 2026-12-17: 25 s och 8 s väntan på en redan död kanal). Nu märks slutet direkt och await() kastar IOException.
+ */
 internal class FrameReader(private val input: InputStream, private val log: (String) -> Unit) {
     private var buf = ByteArray(0)
+    private val chunks = LinkedBlockingQueue<ByteArray>()
+    @Volatile private var ended: String? = null
+    @Volatile private var closing = false
 
     /** Får varje inläst ram (t.ex. låtinfo som högtalaren skickar på eget initiativ). */
     var onFrame: ((Frame) -> Unit)? = null
@@ -132,9 +144,33 @@ internal class FrameReader(private val input: InputStream, private val log: (Str
     /** Senaste anslutningssteg per enhet (04 01 06 07 <adr> <steg>), även om ramen lästes av ett annat anrop. */
     val deviceSteps = mutableMapOf<String, Int>()
 
+    init {
+        Thread({
+            val b = ByteArray(1024)
+            var why = "speaker closed the connection"
+            try {
+                while (true) {
+                    val r = input.read(b)
+                    if (r < 0) break
+                    if (r > 0) chunks.put(b.copyOf(r))
+                }
+            } catch (e: IOException) {
+                why = e.message ?: "connection lost"
+            }
+            ended = why
+            // Tidpunkten för avbrottet (saknades i loggarna 2026-12-17). Inte när appen själv stänger.
+            if (!closing) log("Control channel ended ($why).")
+            chunks.put(END)
+        }, "bose-reader").apply { isDaemon = true; start() }
+    }
+
+    /** Appen stänger själv: tråden avslutas utan loggrad. */
+    fun close() { closing = true }
+
     /**
      * Väntar på en ram som matchar [match]; loggar allt som kommer utom ramar som matchar [quiet]
      * (batterifrågan varje minut — Niklas 2026-12-01: loggen blev milslång). null vid timeout.
+     * IOException när kanalen är slut — först efter att allt som redan kommit har lämnats ut.
      */
     fun await(millis: Long, quiet: ((Frame) -> Boolean)? = null, match: (Frame) -> Boolean): Frame? {
         val end = System.currentTimeMillis() + millis
@@ -145,20 +181,25 @@ internal class FrameReader(private val input: InputStream, private val log: (Str
                 if (f.block == 0x04 && f.func == 0x01 && f.op == BoseProtocol.OP_RESULT && f.payload.size >= 7) {
                     deviceSteps[f.payload.copyOfRange(0, 6).toAddress()] = f.payload[6].toInt() and 0xFF
                 }
+                // 04 02 06 06 <adr> = enheten bortkopplad: ett gammalt steg 07 får inte längre räknas som anslutet.
+                if (f.block == 0x04 && f.func == 0x02 && f.op == BoseProtocol.OP_RESULT && f.payload.size >= 6) {
+                    deviceSteps.remove(f.payload.copyOfRange(0, 6).toAddress())
+                }
                 try { onFrame?.invoke(f) } catch (_: Exception) {}
                 if (match(f)) return f
             }
-            val n = input.available()
-            if (n > 0) {
-                val chunk = ByteArray(minOf(n, 1024))
-                val r = input.read(chunk)
-                if (r < 0) throw IOException("speaker closed the connection")
-                if (r > 0) buf += chunk.copyOf(r)
-            } else {
-                if (System.currentTimeMillis() >= end) return null
-                Thread.sleep(30)
+            val left = end - System.currentTimeMillis()
+            val chunk = (if (left > 0) chunks.poll(left, TimeUnit.MILLISECONDS) else chunks.poll()) ?: return null
+            if (chunk === END) {
+                chunks.put(END) // nästa await ska också se slutet
+                throw IOException(ended ?: "connection lost")
             }
+            buf += chunk
         }
+    }
+
+    private companion object {
+        val END = ByteArray(0)
     }
 
     private fun next(): Frame? {
@@ -400,8 +441,19 @@ class BoseSession internal constructor(
         // Steg 05 = partnerns ljud. Fälttest 2026-12-02: när party höll kom 05 inom 0,2–3 s; när Ninja släppte
         // allt 5–10 s senare kom 05 aldrig. Steg 01 räcker alltså inte som "klart".
         val key = partner.toAddress()
+        // Ett tapp under väntan på steg 05 räknas (bygge 35: ignorerades förr, och appen kunde säga "klart").
+        val dropped = { f: Frame ->
+            (f.block == 0x04 && f.func == 0x02 && f.op == BoseProtocol.OP_RESULT && f.startsWithAddress(partner)) ||
+                (f.block == 0x01 && f.func == 0x03 && f.op == BoseProtocol.OP_STATUS && f.payload.isNotEmpty() &&
+                    (f.payload[0].toInt() and 0x80) != 0)
+        }
+        var gone = false
         val sound = (reader.deviceSteps[key] ?: -1) >= 0x05 ||
-            awaitUnlessAborted(8000, aborted) { (reader.deviceSteps[key] ?: -1) >= 0x05 } != null
+            awaitUnlessAborted(8000, aborted) {
+                if (dropped(it)) gone = true
+                gone || (reader.deviceSteps[key] ?: -1) >= 0x05
+            }?.let { !gone } == true
+        if (gone) { log("The partner dropped before its sound started – the link failed."); return false }
         if (sound) { log("Partner's sound is up."); return true }
         if (aborted()) return abortLink(partner)
         // Inget steg 05: fråga listan innan vi river något — är partnern kvar behåller vi den.
@@ -411,6 +463,20 @@ class BoseSession internal constructor(
             true -> { log("No sound step from the partner, but it is still linked – keeping it."); true }
             null -> { log("No sound step from the partner and the speaker is busy – keeping the link."); true }
         }
+    }
+
+    /**
+     * Exakt volym: 05 05 02 01 <procent> (provat 2026-12-03 och 2026-12-17). Under party ändras bara värden
+     * (Niklas 2026-12-17: hördes bara i ett rum). Returnerar nivån högtalaren bekräftade, null = inget svar/fel.
+     */
+    fun setVolume(percent: Int): Int? {
+        val level = percent.coerceIn(0, 100)
+        send(0x05, 0x05, 0x02, 0x01, level)
+        val f = reader.await(3000) { it.isReply(0x05, 0x05) } ?: return null.also { log("No answer to the volume command.") }
+        if (f.op != BoseProtocol.OP_STATUS || f.payload.size < 2) return null.also { log("Speaker refused the volume command.") }
+        val max = f.payload[0].toInt() and 0xFF
+        val now = f.payload[1].toInt() and 0xFF
+        return if (max > 0) now * 100 / max else null
     }
 
     /**
@@ -505,7 +571,10 @@ class BoseSession internal constructor(
         reader.await(900) { false }
     }
 
-    override fun close() { try { socket.close() } catch (_: IOException) {} }
+    override fun close() {
+        reader.close()
+        try { socket.close() } catch (_: IOException) {}
+    }
 
     companion object {
         /**
@@ -523,25 +592,37 @@ class BoseSession internal constructor(
             val ways = if (preferred == "ch8") listOf(ch8, spp) else listOf(spp, ch8)
             for ((name, make) in ways) {
                 var socket: BluetoothSocket? = null
+                var reader: FrameReader? = null
                 try {
                     log("Connecting via ${if (name == "spp") "SPP" else "channel ${BoseProtocol.BOSE_CHANNEL}"} …")
                     socket = make()
                     socket.connect()
-                    val reader = FrameReader(socket.inputStream, log)
+                    reader = FrameReader(socket.inputStream, log)
                     val b = byteArrayOf(0x00, 0x01, BoseProtocol.OP_GET.toByte(), 0x00)
                     log("→ ${b.toHex()}")
                     socket.outputStream.write(b)
                     socket.outputStream.flush()
                     val fw = reader.await(2000) { it.block == 0x00 && it.func == 0x01 }
                     if (fw != null && fw.op == BoseProtocol.OP_STATUS) {
-                        val version = String(fw.payload, Charsets.US_ASCII)
-                        log("Bose control channel OK (firmware $version)")
-                        return BoseSession(socket, reader, log, version, name)
+                        // 00 01 = "1.0.4" på båda högtalarna = troligen protokollversionen. Den riktiga firmwaren
+                        // är 00 05 (br3/br4: Ninja "3.1.1"), som Bose Connect frågar efter vid varje anslutning.
+                        val protocol = String(fw.payload, Charsets.US_ASCII)
+                        val q = byteArrayOf(0x00, 0x05, BoseProtocol.OP_GET.toByte(), 0x00)
+                        log("→ ${q.toHex()}")
+                        socket.outputStream.write(q)
+                        socket.outputStream.flush()
+                        val real = reader.await(2000) { it.block == 0x00 && it.func == 0x05 }
+                            ?.takeIf { it.op == BoseProtocol.OP_STATUS && it.payload.isNotEmpty() }
+                            ?.let { String(it.payload, Charsets.US_ASCII) }
+                        log("Bose control channel OK (firmware ${real ?: "?"}, protocol $protocol)")
+                        return BoseSession(socket, reader, log, real ?: protocol, name)
                     }
                     log("  not the Bose control channel")
+                    reader.close()
                     socket.close()
                 } catch (e: Exception) {
                     log("  didn't work: ${e.message ?: e.javaClass.simpleName}")
+                    reader?.close()
                     try { socket?.close() } catch (_: IOException) {}
                 }
             }

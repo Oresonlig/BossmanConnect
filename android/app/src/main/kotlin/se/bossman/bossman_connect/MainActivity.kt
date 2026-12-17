@@ -13,6 +13,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
@@ -115,6 +117,34 @@ class MainActivity : FlutterActivity() {
      */
     @Volatile private var lostPartner: String? = null
     private val relinkTimes = mutableListOf<Long>()
+
+    /**
+     * Tystnad (Niklas 2026-12-17): när sagorna är slut somnar högtalarna efter ca 20 min, och då ska appen INTE
+     * återansluta eller länka om (det gav "party connected/disconnected"-rop mitt i natten). Automatiken räddar
+     * bara när musik spelat, appen pausat den eller användaren gjort något de senaste [QUIET_MS].
+     */
+    @Volatile private var lastPlayingAt = 0L
+    @Volatile private var lastUserActionAt = 0L
+
+    /** När appen pausade musiken inför en länkning (0 = inte). Överlever ett avbrott, så att musiken startas igen. */
+    @Volatile private var pausedByAppAt = 0L
+
+    /** Senaste gången högtalaren rapporterade att partnern försvann (räknas även under en återlänkning). */
+    @Volatile private var lastDropAt = 0L
+
+    private fun pausePending() = pausedByAppAt > 0 && System.currentTimeMillis() - pausedByAppAt < PAUSE_VALID_MS
+
+    private fun activeRecently(): Boolean {
+        val now = System.currentTimeMillis()
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return speakerPlayState == 0x01 || am.isMusicActive || pausePending() ||
+            now - lastPlayingAt < QUIET_MS || now - lastUserActionAt < QUIET_MS
+    }
+
+    private fun quietText(): String {
+        val last = maxOf(lastPlayingAt, lastUserActionAt)
+        return if (last == 0L) "a while" else "${(System.currentTimeMillis() - last) / 60_000} min"
+    }
 
     // ---- Logg till fil (Niklas 2026-12-01: loggen försvann när appen stängdes) ----
 
@@ -258,21 +288,47 @@ class MainActivity : FlutterActivity() {
                     abortParty = false
                     linkedPartner = null
                     lostPartner = null
+                    lastUserActionAt = System.currentTimeMillis()
+                    // Ett tryck nollar räknaren: tidigare automatiska försök ska inte spärra en party du själv startar.
+                    synchronized(relinkTimes) { relinkTimes.clear() }
                     onSession(result) { s -> userParty(s, call.argument<String>("partner")) }
                 }
                 // Körs på huvudtråden (I/O-tråden är upptagen med party): sätter bara flaggan som party läser.
                 "abort" -> {
                     abortParty = true
+                    lostPartner = null
                     result.success(true)
+                }
+                // STOP (Niklas 2026-12-17): ingen automatik alls förrän användaren trycker CONNECT eller PARTY.
+                "stopAuto" -> {
+                    abortParty = true
+                    linkedPartner = null
+                    lostPartner = null
+                    pausedByAppAt = 0
+                    result.success(true)
+                }
+                // Stänger bara kanalen (en automatisk återanslutning som stoppades medan den pågick). Ingen "disconnected".
+                "closeSession" -> io.execute {
+                    linkedPartner = null
+                    session?.close(); session = null; sessionAddress = null
+                    mainHandler.post { result.success(null) }
+                }
+                "setVolume" -> {
+                    lastUserActionAt = System.currentTimeMillis()
+                    val level = call.argument<Int>("level") ?: 0
+                    onSession(result) { s -> s.setVolume(level) }
                 }
                 "unlink" -> {
                     linkedPartner = null
                     lostPartner = null
+                    pausedByAppAt = 0
                     onSession(result) { s -> linkedPartner = null; unlink(s, call.argument<String>("partner")) }
                 }
                 "swap" -> {
                     linkedPartner = null
                     lostPartner = null
+                    pausedByAppAt = 0
+                    lastUserActionAt = System.currentTimeMillis()
                     onSession(result) { s -> linkedPartner = null; swap(s, call.argument<String>("partner")) }
                 }
                 "audioMode" -> {
@@ -292,6 +348,7 @@ class MainActivity : FlutterActivity() {
                 "disconnectAll" -> {
                     linkedPartner = null
                     lostPartner = null
+                    pausedByAppAt = 0
                     io.execute {
                         val s = session
                         val host = sessionAddress
@@ -347,26 +404,61 @@ class MainActivity : FlutterActivity() {
         a2dp?.getConnectionState(d)?.let { it == BluetoothProfile.STATE_CONNECTED }
     } catch (_: Exception) { null }
 
+    @SuppressLint("MissingPermission")
+    private fun label(d: BluetoothDevice): String = try {
+        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) d.alias else null) ?: d.name ?: d.address
+    } catch (_: Exception) { d.address }
+
+    /** Högtalarna appen arbetar med just nu (värd, partner, sparade val). */
+    private fun isOurSpeaker(address: String): Boolean =
+        listOfNotNull(sessionAddress, linkedPartner, lostPartner, prefs.getString("primary", null), prefs.getString("partner", null))
+            .any { it.equals(address, ignoreCase = true) }
+
+    /**
+     * Ljudets och radiolänkens läge. Förr gick ljudändringar bara till gränssnittet och syntes aldrig i loggen
+     * (analysen 2026-12-17 kunde inte avgöra när ljudet försvann). Bygge 35 loggar dem.
+     */
     private fun listenForAudio() {
         if (audioReceiver != null) return
         val r = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 @Suppress("DEPRECATION")
                 val d = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
-                val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
-                if (state != BluetoothProfile.STATE_CONNECTED && state != BluetoothProfile.STATE_DISCONNECTED) return
-                channel.invokeMethod(
-                    "audio",
-                    mapOf("address" to d.address, "connected" to (state == BluetoothProfile.STATE_CONNECTED)),
-                )
+                when (intent.action) {
+                    BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
+                        val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                        if (state != BluetoothProfile.STATE_CONNECTED && state != BluetoothProfile.STATE_DISCONNECTED) return
+                        val up = state == BluetoothProfile.STATE_CONNECTED
+                        log("Audio: ${label(d)} ${if (up) "connected" else "disconnected"}.")
+                        channel.invokeMethod("audio", mapOf("address" to d.address, "connected" to up))
+                    }
+                    BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED -> {
+                        // Telefonens ljudström startar/stannar = musik spelade fram till nu (tystnadsregeln).
+                        if (isOurSpeaker(d.address)) lastPlayingAt = System.currentTimeMillis()
+                        when (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)) {
+                            BluetoothA2dp.STATE_PLAYING -> log("Audio: streaming to ${label(d)}.")
+                            BluetoothA2dp.STATE_NOT_PLAYING -> log("Audio: stopped streaming to ${label(d)}.")
+                        }
+                    }
+                    BluetoothDevice.ACTION_ACL_CONNECTED ->
+                        if (isOurSpeaker(d.address)) log("Bluetooth: radio link to ${label(d)} up.")
+                    BluetoothDevice.ACTION_ACL_DISCONNECTED ->
+                        if (isOurSpeaker(d.address)) log("Bluetooth: radio link to ${label(d)} down.")
+                }
             }
+        }
+        val filter = IntentFilter().apply {
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
         }
         try {
             // Systemets broadcast — kräver ingen exported-flagga, men Android 13+ vill ha en uttrycklig.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(r, IntentFilter(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED), Context.RECEIVER_EXPORTED)
+                registerReceiver(r, filter, Context.RECEIVER_EXPORTED)
             } else {
-                registerReceiver(r, IntentFilter(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED))
+                registerReceiver(r, filter)
             }
             audioReceiver = r
         } catch (_: Exception) {
@@ -463,7 +555,7 @@ class MainActivity : FlutterActivity() {
      * före Bose-kanalen). Dolt API (BluetoothA2dp.connect) — kan nekas. Utfallet loggas; "No audio"-pillen (öppnar Bluetooth-inställningarna) finns
      * kvar som reserv.
      */
-    private fun tryConnectAudio(device: BluetoothDevice) {
+    private fun tryConnectAudio(device: BluetoothDevice, stop: () -> Boolean = { false }) {
         val proxy = a2dp ?: return log("Audio: Android's audio service isn't ready – skipping auto-connect.")
         try {
             val ok = proxy.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(proxy, device) as? Boolean
@@ -472,7 +564,7 @@ class MainActivity : FlutterActivity() {
             // Bose Connect öppnade sin kanal ca 0,3 s EFTER att ljudet var uppe. Fälttest 2026-12-02 21:13: kanalen
             // öppnad 1,5 s efter förfrågan, medan Ninja ännu anslöt ljudet → Ninja slutade svara och stängde kanalen.
             val end = System.currentTimeMillis() + 10000
-            while (audioConnected(device) != true && System.currentTimeMillis() < end) Thread.sleep(250)
+            while (audioConnected(device) != true && System.currentTimeMillis() < end && !stop()) Thread.sleep(250)
             log(if (audioConnected(device) == true) "Audio: connected." else "Audio: not connected after 10 s – continuing.")
             Thread.sleep(500)
         } catch (e: java.lang.reflect.InvocationTargetException) {
@@ -510,6 +602,8 @@ class MainActivity : FlutterActivity() {
         linkedPartner = null
         if (!auto) {
             lostPartner = null
+            lastUserActionAt = System.currentTimeMillis()
+            synchronized(relinkTimes) { relinkTimes.clear() }
             if (ReconnectGuard.disarm(this)) log("Reconnect guard off.")
         }
         io.execute {
@@ -591,6 +685,8 @@ class MainActivity : FlutterActivity() {
             if (f.block == 0x05 && f.func == 0x04 && f.op == BoseProtocol.OP_STATUS && f.payload.size >= 3) {
                 val state = f.payload[0].toInt() and 0xFF
                 val pos = ((f.payload[1].toInt() and 0xFF) shl 8) or (f.payload[2].toInt() and 0xFF)
+                // Spelade fram till nu (eller spelar) → räknas som aktivitet för tystnadsregeln.
+                if (state == 0x01 || speakerPlayState == 0x01) lastPlayingAt = System.currentTimeMillis()
                 speakerPlayState = state
                 mainHandler.post { channel.invokeMethod("playState", mapOf("state" to state, "position" to pos)) }
             }
@@ -617,16 +713,26 @@ class MainActivity : FlutterActivity() {
      */
     private fun watchPartner(f: Frame) {
         val lp = linkedPartner ?: return
-        if (relinkPending) return
         val partner = parseAddress(lp) ?: return
         val dropped = f.block == 0x04 && f.func == 0x02 && f.op == BoseProtocol.OP_RESULT && f.startsWithAddress(partner)
         val partyOff = f.block == 0x01 && f.func == 0x03 && f.op == BoseProtocol.OP_STATUS &&
             f.payload.isNotEmpty() && (f.payload[0].toInt() and 0x80) != 0
-        if (dropped || partyOff) scheduleRelink(lp, if (dropped) "speaker reported the partner gone" else "party mode ended")
+        if (!dropped && !partyOff) return
+        // Noteras även under en återlänkning, så att partyFlow inte rapporterar "klart" över ett tapp.
+        lastDropAt = System.currentTimeMillis()
+        if (relinkPending) return
+        scheduleRelink(lp, if (dropped) "speaker reported the partner gone" else "party mode ended")
     }
 
     private fun scheduleRelink(partner: String, why: String) {
         val now = System.currentTimeMillis()
+        if (!activeRecently()) {
+            // Högtalarna somnar efter sagorna — ingen återlänkning som väcker dem och ropar "party connected".
+            log("Partner left after ${quietText()} without music – not relinking. Tap PARTY to link again.")
+            linkedPartner = null
+            mainHandler.post { channel.invokeMethod("relink", mapOf("state" to "gave_up", "partner" to partner)) }
+            return
+        }
         synchronized(relinkTimes) {
             relinkTimes.removeAll { now - it > RELINK_WINDOW_MS }
             if (relinkTimes.size >= RELINK_MAX) {
@@ -656,7 +762,7 @@ class MainActivity : FlutterActivity() {
         var ok = false
         try {
             if (s != null && linkedPartner == partner) {
-                ok = partyFlow(s, parseAddress(partner)!!)
+                ok = partyFlow(s, parseAddress(partner)!!, auto = true)
             }
         } catch (e: NoAnswer) {
             log(e.message ?: "no answer")
@@ -693,10 +799,13 @@ class MainActivity : FlutterActivity() {
 
     private fun closeAfterError(e: Exception) {
         log("Connection error: ${e.message ?: e.javaClass.simpleName}")
-        linkedPartner?.let { lostPartner = it }
+        // Tystnadsregeln (Niklas 2026-12-17): har inget spelat på länge har högtalaren troligen somnat.
+        val rescue = activeRecently()
+        if (!rescue) log("No music for ${quietText()} – letting the speakers sleep (no reconnect).")
+        linkedPartner?.let { if (rescue) lostPartner = it }
         linkedPartner = null
         session?.close(); session = null; sessionAddress = null
-        mainHandler.post { channel.invokeMethod("disconnected", null) }
+        mainHandler.post { channel.invokeMethod("disconnected", mapOf("reconnect" to rescue)) }
     }
 
     // ---- Vilken post i högtalarens lista är DEN HÄR telefonen? ----
@@ -757,7 +866,7 @@ class MainActivity : FlutterActivity() {
     private fun userParty(s: BoseSession, partnerAddress: String?): Boolean {
         val partner = parseAddress(partnerAddress) ?: return false.also { log("Pick a partner speaker first.") }
         linkedPartner = null
-        val ok = partyFlow(s, partner)
+        val ok = partyFlow(s, partner, auto = false)
         if (ok) linkedPartner = partner.toAddress()
         return ok
     }
@@ -767,7 +876,8 @@ class MainActivity : FlutterActivity() {
      * Misslyckas det: försök 2 — avsluta halvlänken, rensa partnern via en egen kanal och länka igen.
      * Kanalen mot partnern får den att börja ta telefonljudet (br3), så den öppnas bara när det behövs.
      */
-    private fun partyFlow(s: BoseSession, partner: ByteArray): Boolean {
+    /** [auto] = automatisk återlänkning: ger upp i stället för att länka när telefonens ljud inte kommer tillbaka. */
+    private fun partyFlow(s: BoseSession, partner: ByteArray, auto: Boolean): Boolean {
         val paired = try { s.paired() } catch (e: NoAnswer) { log("Couldn't list the speaker's devices – continuing."); null }
         if (paired?.any { it.connected && it.address.contentEquals(partner) } == true) {
             log("The partner is already linked.")
@@ -778,25 +888,41 @@ class MainActivity : FlutterActivity() {
         if (abortParty) return aborted()
         if (phone.sure && paired != null) makeRoom(s, "the speaker", paired, listOf(phone.address, partner))
         if (abortParty) return aborted()
+        if (!ensurePhoneAudio(auto)) return false
         waitForPhoneAudio(s, phone.address)
         if (abortParty) return aborted()
         val paused = pauseMusic(s)
-        if (abortParty) { if (paused) resumeMusic(); return aborted() }
-        val ok = linkTwice(s, partner, phone)
+        if (abortParty) {
+            if (paused) resumeMusic(s)
+            pausedByAppAt = 0
+            return aborted()
+        }
+        val ok = linkTwice(s, partner, phone, auto)
+        // Pausade appen musiken vid ett tidigare försök (som dog) ska den också startas igen (fälttest 2026-12-17 E).
+        val resume = paused || pausePending()
         if (ok) {
             // Redan nu, så att ett avbrott under väntan nedan räknas som tappad party (lostPartner → återlänkning).
             linkedPartner = partner.toAddress()
+            val linkedAt = System.currentTimeMillis()
             // Låt rollbytet och partnerns ljud sätta sig innan något strömmar eller skickas igen.
             s.settle(3000)
-            if (paused) resumeMusic()
-        } else if (paused) {
+            if (lastDropAt >= linkedAt) {
+                // Ingen automatisk återlänkning ovanpå (watchPartner kan redan ha lagt en): den väntande ser
+                // att linkedPartner är tömd och avstår. Du ser "failed" och väljer själv.
+                linkedPartner = null
+                log("The partner dropped right after linking – the link failed.")
+                if (resume) log("The music stays paused – press play when the speakers are back.")
+                return false
+            }
+            if (resume) resumeMusic(s)
+        } else if (resume) {
             // Dog länken spelar telefonen annars upp i sin egen högtalare.
             log("The music stays paused – press play when the speaker is back.")
         }
         return ok
     }
 
-    private fun linkTwice(s: BoseSession, partner: ByteArray, phone: Phone): Boolean {
+    private fun linkTwice(s: BoseSession, partner: ByteArray, phone: Phone, auto: Boolean): Boolean {
         if (s.party(partner, phone.address) { abortParty }) return true
         if (abortParty) return false
 
@@ -805,9 +931,30 @@ class MainActivity : FlutterActivity() {
         if (abortParty) return aborted()
         clearPartner(partner, phone)
         if (abortParty) return aborted()
+        if (!ensurePhoneAudio(auto)) return false
         waitForPhoneAudio(s, phone.address)
         if (abortParty) return aborted()
         return s.party(partner, phone.address) { abortParty }
+    }
+
+    /**
+     * Telefonens ljud (A2DP) till värden måste vara uppe före en länk (fälttest 2026-12-17 C: ljudet var borta,
+     * appen länkade ändå och musiken kom ur mobilen). Är det nere: be Android ansluta det igen.
+     * false = ge upp (bara vid automatisk återlänkning; vid PARTY skyddar resumeMusic mot ljud ur mobilen).
+     */
+    @SuppressLint("MissingPermission")
+    private fun ensurePhoneAudio(auto: Boolean): Boolean {
+        val host = sessionAddress?.let { a -> try { adapter()?.getRemoteDevice(a) } catch (_: Exception) { null } } ?: return true
+        if (audioConnected(host) != false) return true
+        log("Your phone's sound isn't connected to the speaker – connecting it first …")
+        tryConnectAudio(host) { abortParty }
+        if (audioConnected(host) != false) return true
+        if (auto) {
+            log("The phone's sound didn't come back – not relinking automatically. Tap PARTY when the sound is back.")
+            return false
+        }
+        log("The phone's sound still isn't connected – linking anyway, but the app won't start the music.")
+        return true
     }
 
     /**
@@ -833,14 +980,69 @@ class MainActivity : FlutterActivity() {
         val end = System.currentTimeMillis() + 3000
         while (am.isMusicActive && System.currentTimeMillis() < end) s.settle(250)
         if (am.isMusicActive) { log("The player didn't pause – linking anyway."); return false }
+        pausedByAppAt = System.currentTimeMillis()
         var left = STREAM_CLOSE_MS
         while (left > 0 && !abortParty) { s.settle(250); left -= 250 }
         return true
     }
 
-    private fun resumeMusic() {
-        log("Starting the music again.")
+    /**
+     * Startar musiken igen — men bara om ljudet går till högtalaren (fälttest 2026-12-17 C: PLAY skickades när
+     * telefonens ljud var borta och musiken kom ur mobilen). Väntar högst 10 s på att ljudvägen är klar.
+     * Okänt läge räknas som klart (som förr); bara ett tydligt "nej" stoppar.
+     */
+    @SuppressLint("MissingPermission")
+    private fun resumeMusic(s: BoseSession) {
+        val host = sessionAddress?.let { a -> try { adapter()?.getRemoteDevice(a) } catch (_: Exception) { null } }
+        val end = System.currentTimeMillis() + 10000
+        var problem = soundProblem(host)
+        while (problem != null && System.currentTimeMillis() < end && !abortParty) {
+            s.settle(500)
+            problem = soundProblem(host)
+        }
+        if (problem != null) {
+            log("Not starting the music: $problem. Press play when the sound is back on the speaker.")
+            return
+        }
+        log("Starting the music again (sound goes to ${routeText() ?: "the speaker"}).")
         mediaKey(getSystemService(Context.AUDIO_SERVICE) as AudioManager, KeyEvent.KEYCODE_MEDIA_PLAY)
+        pausedByAppAt = 0
+    }
+
+    /** null = ljudet går (troligen) till högtalaren; annars orsaken. */
+    private fun soundProblem(host: BluetoothDevice?): String? {
+        if (host != null && audioConnected(host) == false) return "the phone's sound isn't connected to the speaker"
+        val route = mediaRoute() ?: return null
+        val bt = route.any { it in BT_OUTPUTS }
+        if (!bt && route.contains(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)) return "Android would play it on the phone's own speaker"
+        return null
+    }
+
+    /**
+     * Var Android spelar media just nu (AudioManager.getAudioDevicesForAttributes, API 33). Anropas via
+     * reflektion så att bygget inte beror på API-nivån; null = okänt.
+     */
+    private fun mediaRoute(): List<Int>? {
+        if (Build.VERSION.SDK_INT < 33) return null
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+            val list = am.javaClass.getMethod("getAudioDevicesForAttributes", AudioAttributes::class.java)
+                .invoke(am, attrs) as? List<*> ?: return null
+            list.mapNotNull { d -> try { d?.javaClass?.getMethod("getType")?.invoke(d) as? Int } catch (_: Exception) { null } }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun routeText(): String? {
+        val route = mediaRoute() ?: return null
+        return when {
+            route.any { it in BT_OUTPUTS } -> "Bluetooth"
+            route.contains(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) -> "the phone's speaker"
+            route.isEmpty() -> null
+            else -> "output type ${route.joinToString()}"
+        }
     }
 
     private fun mediaKey(am: AudioManager, code: Int) {
@@ -1065,6 +1267,17 @@ class MainActivity : FlutterActivity() {
         /** Paus → stängd ljudström tog ca 3 s i br3 (AVDTP SUSPEND); en sekunds marginal. */
         private const val STREAM_CLOSE_MS = 4000
         private const val KEEPALIVE_MS = 5 * 60 * 1000L
+
+        /** Tystnad längre än så här = högtalarna får somna, ingen automatik (Niklas 2026-12-17). */
+        private const val QUIET_MS = 2 * 60 * 1000L
+
+        /** Hur länge "appen pausade musiken" gäller efter ett avbrott. */
+        private const val PAUSE_VALID_MS = 5 * 60 * 1000L
+
+        /** Bluetooth-utgångar: A2DP, BLE-headset/-högtalare, BLE-broadcast. */
+        private val BT_OUTPUTS = setOf(
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, 26, 27, 30,
+        )
     }
 }
 

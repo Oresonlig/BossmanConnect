@@ -130,6 +130,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _showDetails = false;
   Timer? _batteryPoll;
   int _autoReconnects = 0; // automatiska återanslutningar i rad (nollas när användaren trycker CONNECT)
+  bool _autoPending = false; // automatisk återanslutning väntar eller pågår → CONNECT-knappen blir STOP
+  int _autoGen = 0; // ökas av STOP och av CONNECT: väntande automatiska försök släpps
 
   // Självuppdatering (lib/updater.dart). Kollar BARA när man trycker CHECK FOR UPDATES,
   // som MK2:s SYNC NOW (Niklas 2026-11-26) — inga automatiska nätanrop.
@@ -155,7 +157,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         case 'audio':
           _onAudio(Map<String, Object?>.from(call.arguments as Map));
         case 'disconnected':
-          _onDisconnected();
+          final args = call.arguments;
+          _onDisconnected(reconnect: !(args is Map && args['reconnect'] == false));
         case 'volume':
           if (mounted) setState(() => _volume = call.arguments as int);
         case 'charging':
@@ -456,7 +459,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  void _onDisconnected() {
+  /// [reconnect] = false: Kotlin-sidan såg ingen musik på länge (högtalarna somnar efter sagorna) → låt dem sova.
+  void _onDisconnected({bool reconnect = true}) {
     _batteryPoll?.cancel();
     final address = _conn?.address;
     if (mounted) {
@@ -471,7 +475,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     // Under SWAP har sessionen redan bytts till partnern — återanslut aldrig till den gamla värden
     // (den skulle kunna ta tillbaka telefonens ljud).
     if (_busy == 'swap') return;
-    if (address != null) _scheduleReconnect(address);
+    if (address != null && reconnect) _scheduleReconnect(address);
   }
 
   /// Högtalaren kan kasta ut kontrollkanalen (fälttest 2026-11-27: "Broken pipe" efter misslyckad party).
@@ -481,22 +485,57 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const _maxAutoReconnects = 3;
 
   void _scheduleReconnect(String address) {
-    if (_autoReconnects >= _maxAutoReconnects) return;
+    if (_autoReconnects >= _maxAutoReconnects) {
+      _setAutoPending(false);
+      return;
+    }
     _autoReconnects++;
     final wait = 5 * _autoReconnects;
     _addLog('Reconnecting in $wait s (attempt $_autoReconnects of $_maxAutoReconnects) …');
-    _reconnectLater(address, wait, 0);
+    _setAutoPending(true);
+    _reconnectLater(address, wait, 0, _autoGen);
   }
 
-  void _reconnectLater(String address, int seconds, int tries) {
+  void _setAutoPending(bool on) {
+    if (_autoPending == on) return;
+    if (mounted) {
+      setState(() => _autoPending = on);
+    } else {
+      _autoPending = on;
+    }
+  }
+
+  void _reconnectLater(String address, int seconds, int tries, int gen) {
     Future.delayed(Duration(seconds: seconds), () {
-      if (!mounted || _selected != address || _conn != null) return;
+      if (!mounted || gen != _autoGen) return;
+      if (_selected != address || _conn != null) {
+        _setAutoPending(false);
+        return;
+      }
       if (_busy != null) {
-        if (tries < 10) _reconnectLater(address, 5, tries + 1);
+        if (tries < 10) {
+          _reconnectLater(address, 5, tries + 1, gen);
+        } else {
+          _setAutoPending(false);
+        }
         return;
       }
       _connect(auto: true);
     });
+  }
+
+  /// STOP (Niklas 2026-12-17): stoppar automatisk återanslutning och återlänkning tills du själv trycker
+  /// CONNECT eller PARTY. Pågår en automatisk anslutning stängs den när den blir klar.
+  Future<void> _stopAuto() async {
+    _autoGen++;
+    _autoReconnects = _maxAutoReconnects;
+    setState(() => _autoPending = false);
+    _addLog('Stopped – no automatic reconnect until you tap CONNECT.');
+    try {
+      await _bose.invokeMethod('stopAuto');
+    } on PlatformException catch (e) {
+      _addLog(e.message ?? e.code);
+    }
   }
 
   Connection _parseConnection(String address, Map raw) {
@@ -528,7 +567,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _connect({bool auto = false}) async {
     final address = _selected;
     if (address == null || _busy != null) return;
-    if (!auto) _autoReconnects = 0;
+    if (!auto) {
+      _autoReconnects = 0;
+      _autoGen++; // ett eget tryck tar över från väntande automatiska försök
+      _autoPending = false;
+    }
+    final gen = _autoGen;
+    // Ändras räknaren under anropet har ett nytt försök lagts i kö (direkt nedan eller via 'disconnected'),
+    // eller STOP tryckts — då rör finally inte STOP-läget.
+    final attemptsBefore = _autoReconnects;
     await _bose.invokeMethod('saveSettings', {'primary': address});
     _batteryPoll?.cancel();
     setState(() {
@@ -540,6 +587,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
     try {
       final raw = await _bose.invokeMapMethod<String, Object?>('connect', {'address': address, 'auto': auto}) ?? {};
+      // STOP trycktes medan den automatiska anslutningen pågick → stäng den i stället för att visa den.
+      if (auto && gen != _autoGen) {
+        await _bose.invokeMethod('closeSession');
+        _addLog('Automatic reconnect stopped.');
+        return;
+      }
       final c = _parseConnection(address, raw);
       // Automatisk återanslutning där Bose-kanalen inte svarade = misslyckad, inte "bara batteri"
       // (2026-12-02 21:14:37 gav appen upp efter försök 1 och fick startas om).
@@ -565,7 +618,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } on PlatformException catch (e) {
       _addLog(e.message ?? e.code);
     } finally {
-      if (mounted) setState(() => _busy = null);
+      if (mounted) {
+        setState(() {
+          _busy = null;
+          if (_autoReconnects == attemptsBefore) _autoPending = false;
+        });
+      }
     }
   }
 
@@ -662,6 +720,65 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _aborting = false;
         });
       }
+    }
+  }
+
+  /// Exakt volym (Niklas 2026-12-17): knapparna på högtalaren tar 1 %, telefonen ca 7 %. Skickar 05 05 02 01 <%>.
+  /// Under party ändras bara värden (provat 2026-12-17: hördes bara i ett rum).
+  Future<void> _volumeDialog() async {
+    if (_conn == null || _busy != null) return;
+    final field = TextEditingController(text: _volume?.toString() ?? '');
+    int? read() {
+      final v = int.tryParse(field.text.trim());
+      return v?.clamp(0, 100).toInt();
+    }
+
+    void step(int d) {
+      final v = ((read() ?? _volume ?? 0) + d).clamp(0, 100).toInt();
+      field.text = '$v';
+      field.selection = TextSelection.collapsed(offset: field.text.length);
+    }
+
+    final level = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _card,
+        title: const Text('Volume', style: TextStyle(color: Colors.white)),
+        content: Row(
+          children: [
+            IconButton(onPressed: () => step(-1), icon: const Icon(Icons.remove_rounded, color: _muted)),
+            Expanded(
+              child: TextField(
+                controller: field,
+                autofocus: true,
+                textAlign: TextAlign.center,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(3)],
+                style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.w700),
+                decoration: const InputDecoration(suffixText: '%', hintText: '0–100'),
+                onSubmitted: (_) => Navigator.pop(ctx, read()),
+              ),
+            ),
+            IconButton(onPressed: () => step(1), icon: const Icon(Icons.add_rounded, color: _muted)),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('CANCEL')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, read()), child: const Text('OK')),
+        ],
+      ),
+    );
+    // Ingen dispose här: dialogens stängningsanimation använder fältet en stund till.
+    if (level == null || !mounted || _conn == null || _busy != null) return;
+    setState(() => _busy = 'send');
+    try {
+      final now = await _bose.invokeMethod<int>('setVolume', {'level': level});
+      if (now != null && mounted) setState(() => _volume = now);
+      _addLog(now != null ? 'Volume $now%' : 'Volume change failed ✘');
+    } on PlatformException catch (e) {
+      _addLog(e.message ?? e.code);
+    } finally {
+      if (mounted) setState(() => _busy = null);
     }
   }
 
@@ -1013,7 +1130,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           ],
                         ],
                       ),
-                      if (c.bose && (_nowPlaying != null || _volume != null)) ...[
+                      if (c.bose) ...[
                         const SizedBox(height: 4),
                         Row(
                           children: [
@@ -1028,12 +1145,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               ),
                             ] else
                               const Spacer(),
-                            if (_volume != null) ...[
-                              const SizedBox(width: 8),
-                              const Icon(Icons.volume_up_rounded, size: 14, color: _muted),
-                              const SizedBox(width: 2),
-                              Text('$_volume%', style: const TextStyle(color: _muted, fontSize: 13)),
-                            ],
+                            // Tryck = skriv in exakt volym (Niklas 2026-12-17). Okänd volym visas som "–%".
+                            const SizedBox(width: 8),
+                            InkWell(
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: _busy != null ? null : _volumeDialog,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Icons.volume_up_rounded, size: 14, color: _muted),
+                                    const SizedBox(width: 2),
+                                    Text('${_volume ?? '–'}%', style: const TextStyle(color: _muted, fontSize: 13)),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                         if (_nowPlaying != null) ..._progressRow(),
@@ -1076,11 +1204,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   foregroundColor: _teal,
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
                 ),
-                onPressed: _selected == null || _busy != null ? null : _connect,
-                icon: connecting
+                // Under automatisk återanslutning blir knappen STOP (Niklas 2026-12-17: nattens "party connected"-rop).
+                onPressed: _autoPending ? _stopAuto : (_selected == null || _busy != null ? null : _connect),
+                icon: connecting || _autoPending
                     ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
                     : const Icon(Icons.bluetooth_connected_rounded),
-                label: Text(connecting ? 'CONNECTING …' : 'CONNECT',
+                label: Text(
+                    _autoPending
+                        ? 'RECONNECTING … TAP TO STOP'
+                        : connecting
+                            ? 'CONNECTING …'
+                            : 'CONNECT',
                     style: const TextStyle(fontWeight: FontWeight.w700, letterSpacing: 1.2)),
               ),
             ),
