@@ -413,6 +413,8 @@ class BoseSession internal constructor(
      * så att högtalaren slutar försöka.
      */
     fun party(partner: ByteArray, phone: ByteArray, aborted: () -> Boolean = { false }): Boolean {
+        // Ett steg 05/07 från en tidigare länk får inte räknas som att partnerns ljud är uppe nu.
+        reader.deviceSteps.remove(partner.toAddress())
         send(0x04, 0x01, BoseProtocol.OP_START, 0x0D, BoseProtocol.PARTY_MODE, *partner.ints(), *phone.ints())
         val res = awaitUnlessAborted(15000, aborted) { it.isReply(0x04, 0x01) }
         if (aborted()) return abortLink(partner)

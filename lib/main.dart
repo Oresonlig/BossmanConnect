@@ -125,9 +125,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String? _nowPlaying; // "titel · artist" från högtalaren (05 06), null = inget känt
   int? _volume; // högtalarens volym i % (05 05), null = inget känt
   Connection? _conn;
-  String? _busy; // 'connect' | 'party' | 'relink' | 'unlink' | 'swap' | 'mode' | 'send' | 'disconnect'
+  String? _busy; // 'connect' | 'party' | 'relink' | 'unlink' | 'swap' | 'mode' | 'send' | 'disconnect' | 'test'
   bool _stereo = false; // ljudläge under party (04 0B): false = party (samma ljud), true = stereo
   bool _showDetails = false;
+  String _testLine = ''; // AUTO TEST: vilket varv som körs
   Timer? _batteryPoll;
   int _autoReconnects = 0; // automatiska återanslutningar i rad (nollas när användaren trycker CONNECT)
   bool _autoPending = false; // automatisk återanslutning väntar eller pågår → CONNECT-knappen blir STOP
@@ -150,6 +151,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       switch (call.method) {
         case 'log':
           _addLog(call.arguments as String, persist: false); // redan sparad av Kotlin-sidan
+        case 'test':
+          if (mounted) setState(() => _testLine = call.arguments as String);
         case 'relink':
           _onRelink(Map<String, Object?>.from(call.arguments as Map));
         case 'battery':
@@ -836,7 +839,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   /// ABORT under LINKING (Niklas 2026-11-28). Native-sidan avbryter vid nästa kontrollpunkt.
   Future<void> _abortParty() async {
-    if ((_busy != 'party' && _busy != 'relink') || _aborting) return;
+    if ((_busy != 'party' && _busy != 'relink' && _busy != 'test') || _aborting) return;
     setState(() => _aborting = true);
     _addLog('Aborting …');
     try {
@@ -844,6 +847,78 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } on PlatformException catch (e) {
       _addLog(e.message ?? e.code);
     }
+  }
+
+  /// AUTO TEST (Niklas 2026-12-22): Kotlin-sidan länkar 24 gånger på egen hand och skriver en rapport.
+  Future<void> _autoTest() async {
+    final partner = _partner;
+    if (_conn == null || partner == null || _busy != null) return;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _card,
+        title: const Text('Auto test', style: TextStyle(color: Colors.white)),
+        content: const Text(
+          'Links and unlinks the speakers 24 times, about 30–45 minutes. The speakers will announce party mode '
+          'every time.\n\n'
+          'Start a playlist longer than an hour first. Leave the app open – the screen stays on – and keep '
+          'other phones away from the speakers.',
+          style: TextStyle(color: Colors.white70),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('CANCEL')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('START')),
+        ],
+      ),
+    );
+    if (go != true || !mounted || _conn == null || _busy != null) return;
+    _batteryPoll?.cancel();
+    setState(() {
+      _busy = 'test';
+      _testLine = 'Starting …';
+    });
+    try {
+      await _bose.invokeMethod('saveSettings', {'partner': partner});
+      final raw =
+          await _bose.invokeMapMethod<String, Object?>('autoTest', {'partner': partner, 'build': currentBuild}) ?? {};
+      final message = (raw['message'] as String?) ?? 'Auto test ended.';
+      _addLog(message);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      if (raw['closed'] == true) {
+        // Testet byter värd och stänger kanalen när det är klart: CONNECT för att fortsätta.
+        setState(() {
+          _conn = null;
+          _nowPlaying = null;
+          _volume = null;
+          _resetClock();
+        });
+      } else {
+        _batteryPoll = Timer.periodic(const Duration(seconds: 60), (_) => _pollBattery());
+      }
+    } on PlatformException catch (e) {
+      _addLog(e.message ?? e.code);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = null;
+          _aborting = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _copyTest() async {
+    String text = '';
+    try {
+      text = await _bose.invokeMethod<String>('testReport') ?? '';
+    } on PlatformException {
+      // visas som "inget resultat"
+    }
+    if (text.isNotEmpty) await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(text.isEmpty ? 'No test result yet' : 'Test result copied')));
   }
 
   /// Automatisk återlänkning när partnern tappats under spelning (Kotlin-sidan sköter själva länken).
@@ -1107,9 +1182,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(sp?.name ?? c.address,
-                          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: Colors.white)),
-                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(sp?.name ?? c.address,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: Colors.white)),
+                          ),
+                          // Häruppe, långt från volymen (Niklas 2026-12-22: tryckte disconnect i stället för ljud).
+                          if (c.bose)
+                            IconButton(
+                              tooltip: 'Disconnect everything (party, speaker and sound)',
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints.tightFor(width: 44, height: 36),
+                              style: const ButtonStyle(tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                              icon: _busy == 'disconnect'
+                                  ? const SizedBox(
+                                      width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                                  : const Icon(Icons.link_off_rounded, color: _muted),
+                              onPressed: _busy != null ? null : _disconnectAll,
+                            ),
+                        ],
+                      ),
                       Row(
                         children: [
                           Flexible(
@@ -1147,17 +1242,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               const Spacer(),
                             // Tryck = skriv in exakt volym (Niklas 2026-12-17). Okänd volym visas som "–%".
                             const SizedBox(width: 8),
-                            InkWell(
-                              borderRadius: BorderRadius.circular(8),
+                            // Turkos pill så att det syns att det är en knapp (Niklas 2026-12-22).
+                            GestureDetector(
+                              behavior: HitTestBehavior.opaque,
                               onTap: _busy != null ? null : _volumeDialog,
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                                decoration: BoxDecoration(
+                                  color: _teal.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(99),
+                                  border: Border.all(color: _teal.withValues(alpha: 0.45)),
+                                ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    const Icon(Icons.volume_up_rounded, size: 14, color: _muted),
-                                    const SizedBox(width: 2),
-                                    Text('${_volume ?? '–'}%', style: const TextStyle(color: _muted, fontSize: 13)),
+                                    const Icon(Icons.volume_up_rounded, size: 18, color: _teal),
+                                    const SizedBox(width: 5),
+                                    Text('${_volume ?? '–'}%',
+                                        style: const TextStyle(
+                                            color: _teal, fontSize: 14, fontWeight: FontWeight.w700)),
                                   ],
                                 ),
                               ),
@@ -1185,14 +1288,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ],
                   ),
                 ),
-                if (c.bose)
-                  IconButton(
-                    tooltip: 'Disconnect everything (party, speaker and sound)',
-                    icon: _busy == 'disconnect'
-                        ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                        : const Icon(Icons.link_off_rounded, color: _muted),
-                    onPressed: _busy != null ? null : _disconnectAll,
-                  ),
               ],
             )
           else
@@ -1368,6 +1463,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                   ],
                 ),
+                if (_busy == 'test') ...[
+                  Text(_testLine, style: const TextStyle(color: Colors.white, fontSize: 13)),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(foregroundColor: _warn),
+                    onPressed: _aborting ? null : _abortParty,
+                    icon: const Icon(Icons.close_rounded, size: 18),
+                    label: Text(_aborting ? 'STOPPING …' : 'STOP TEST'),
+                  ),
+                ] else
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: (_conn?.bose ?? false) && _partner != null && _busy == null ? _autoTest : null,
+                          child: const Text('AUTO TEST'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(child: OutlinedButton(onPressed: _copyTest, child: const Text('COPY RESULT'))),
+                    ],
+                  ),
                 if (_conn?.bose ?? false) ...[
                   const SizedBox(height: 12),
                   TextField(

@@ -28,6 +28,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.view.KeyEvent
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -186,6 +187,7 @@ class MainActivity : FlutterActivity() {
 
     private fun log(msg: String) {
         persist(msg)
+        testLog?.let { l -> synchronized(l) { l.add(System.currentTimeMillis() to msg) } }
         mainHandler.post { channel.invokeMethod("log", msg) }
     }
 
@@ -202,6 +204,7 @@ class MainActivity : FlutterActivity() {
         audioReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
         a2dp?.let { p -> try { adapter()?.closeProfileProxy(BluetoothProfile.A2DP, p) } catch (_: Exception) {} }
         linkedPartner = null
+        abortParty = true // ett pågående AUTO TEST slutar vid nästa kontrollpunkt
         io.execute { session?.close(); session = null }
         io.shutdown()
         logWriter.shutdown()
@@ -299,6 +302,35 @@ class MainActivity : FlutterActivity() {
                     lostPartner = null
                     result.success(true)
                 }
+                "autoTest" -> {
+                    abortParty = false
+                    linkedPartner = null
+                    lostPartner = null
+                    pausedByAppAt = 0
+                    lastUserActionAt = System.currentTimeMillis()
+                    // Skärmen hålls tänd: Android fryser appen i bakgrunden (2026-12-01).
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    val partner = call.argument<String>("partner") ?: ""
+                    val build = call.argument<Int>("build") ?: 0
+                    io.execute {
+                        var closed = false
+                        val message = try {
+                            autoTestProblem(partner) ?: run { closed = true; runAutoTest(partner, build) }
+                        } catch (e: Exception) {
+                            closed = true
+                            "Auto test stopped: ${e.message ?: e.javaClass.simpleName}"
+                        }
+                        testLog = null
+                        testPartner = null
+                        pausedByAppAt = 0
+                        if (closed) testClose()
+                        mainHandler.post {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            result.success(mapOf("closed" to closed, "message" to message))
+                        }
+                    }
+                }
+                "testReport" -> result.success(try { testFile.readText() } catch (_: Exception) { "" })
                 // STOP (Niklas 2026-12-17): ingen automatik alls förrän användaren trycker CONNECT eller PARTY.
                 "stopAuto" -> {
                     abortParty = true
@@ -702,6 +734,7 @@ class MainActivity : FlutterActivity() {
                     channel.invokeMethod("nowPlaying", mapOf("title" to title, "artist" to artist, "album" to album))
                 }
             }
+            watchTestPartner(f)
             watchPartner(f)
         }
         startPumping()
@@ -1185,20 +1218,301 @@ class MainActivity : FlutterActivity() {
         while (System.currentTimeMillis() < end) {
             for (d in devices) {
                 if (audioConnected(d) != true || !asked.add(d.address)) continue
-                try {
-                    val ok = proxy.javaClass.getMethod("disconnect", BluetoothDevice::class.java).invoke(proxy, d) as? Boolean
-                    log(if (ok == true) "Audio: asked Android to drop the sound to ${d.address} …" else "Audio: Android declined to drop the sound to ${d.address}.")
-                } catch (e: java.lang.reflect.InvocationTargetException) {
-                    val c = e.targetException
-                    log("Audio: dropping the sound not allowed (${c.javaClass.simpleName}: ${c.message ?: ""}).")
-                } catch (e: Exception) {
-                    log("Audio: dropping the sound not available (${e.javaClass.simpleName}).")
-                }
+                askDropSound(proxy, d)
             }
             Thread.sleep(500)
         }
         val still = devices.filter { audioConnected(it) == true }
         log(if (still.isEmpty()) "All disconnected ✔" else "Sound still connected to ${still.joinToString { it.address }} – disconnect it in Bluetooth settings.")
+    }
+
+    private fun askDropSound(proxy: BluetoothProfile, d: BluetoothDevice) {
+        try {
+            val ok = proxy.javaClass.getMethod("disconnect", BluetoothDevice::class.java).invoke(proxy, d) as? Boolean
+            log(if (ok == true) "Audio: asked Android to drop the sound to ${d.address} …" else "Audio: Android declined to drop the sound to ${d.address}.")
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            val c = e.targetException
+            log("Audio: dropping the sound not allowed (${c.javaClass.simpleName}: ${c.message ?: ""}).")
+        } catch (e: Exception) {
+            log("Audio: dropping the sound not available (${e.javaClass.simpleName}).")
+        }
+    }
+
+    // ---- AUTO TEST (Niklas 2026-12-22): mäter vad som får party att lyckas, utan hex och utan att lyssna ----
+    //
+    // TEST_BLOCKS block med 4 varv var. Värden växlar mellan blocken; i varje block 2 varv med musik (som vanlig
+    // användning: spelar → paus → länk → PLAY efter 3 s) och 2 tysta, i slumpad ordning. Varje varv = ETT
+    // länkförsök (inget försök 2, ingen återlänkning), håll i 30 s, koppla isär. Rapporten sparas efter varje varv.
+
+    /** Logg under pågående varv (null = inget test). */
+    @Volatile private var testLog: MutableList<Pair<Long, String>>? = null
+    @Volatile private var testPartner: ByteArray? = null
+
+    /** Första tecknet på att partnern försvann, och när. Bara på I/O-tråden. */
+    private var testDrop: Pair<Long, String>? = null
+    private val testFile by lazy { File(filesDir, "bossman-autotest.txt") }
+
+    private class TestRound(val no: Int, val at: Long, val host: String, val music: Boolean) {
+        var tried = false // länkkommandot skickades → varvet räknas
+        var linkMs = -1L // tid till bekräftad länk, -1 = länken lyckades inte
+        var heldMs = 0L
+        var held = false
+        var result = "not run"
+        var trail: List<String> = emptyList() // sista loggraderna före ett fel
+    }
+
+    private fun watchTestPartner(f: Frame) {
+        val p = testPartner ?: return
+        if (testDrop != null) return
+        val gone = f.block == 0x04 && f.func == 0x02 && f.op == BoseProtocol.OP_RESULT && f.startsWithAddress(p)
+        val partyOff = f.block == 0x01 && f.func == 0x03 && f.op == BoseProtocol.OP_STATUS &&
+            f.payload.isNotEmpty() && (f.payload[0].toInt() and 0x80) != 0
+        if (gone) testDrop = System.currentTimeMillis() to "host reported the partner gone"
+        else if (partyOff) testDrop = System.currentTimeMillis() to "host left party mode"
+    }
+
+    private fun testClose() {
+        session?.let { it.listen { }; it.close() }
+        session = null
+        sessionAddress = null
+    }
+
+    private fun musicActive() = (getSystemService(Context.AUDIO_SERVICE) as AudioManager).isMusicActive
+
+    /** Varför testet inte kan starta, null = klart att köra. Ändrar ingenting. */
+    @SuppressLint("MissingPermission")
+    private fun autoTestProblem(partnerAddress: String): String? {
+        val s = session ?: return "Not connected – tap CONNECT first."
+        if (parseAddress(partnerAddress) == null) return "Pick a partner speaker first."
+        val bonded = try { adapter()?.bondedDevices.orEmpty() } catch (_: Exception) { emptySet<BluetoothDevice>() }
+        if (bonded.none { it.address.equals(partnerAddress, ignoreCase = true) }) {
+            return "The partner speaker isn't paired with this phone, so it can't be the host."
+        }
+        if (!musicActive() && speakerPlayState != 0x01) return "Start some music first (a playlist longer than an hour), then tap AUTO TEST."
+        val paired = try { s.paired() } catch (e: NoAnswer) { return "The speaker is busy – try again in a minute." }
+        if (findPhone(s, paired)?.sure != true) return "Couldn't tell which entry in the speaker's list is this phone."
+        return null
+    }
+
+    private fun runAutoTest(partnerAddress: String, build: Int): String {
+        val speakers = listOf(sessionAddress ?: return "Not connected.", partnerAddress)
+        val adapter = adapter() ?: return "Bluetooth is off."
+        val names = speakers.map { label(adapter.getRemoteDevice(it)) }
+        val phone = findPhone(session ?: return "Not connected.", null)?.address ?: return "This phone's address isn't known."
+        ReconnectGuard.disarm(this)
+        val rounds = mutableListOf<TestRound>()
+        val power = mutableListOf<String>()
+        val total = TEST_BLOCKS * 4
+        var end = "running"
+        fun save() {
+            try { testFile.writeText(testReport(rounds, power, names, build, total, end)) } catch (_: Exception) {}
+        }
+        log("Auto test: $total rounds.")
+        try {
+            blocks@ for (block in 0 until TEST_BLOCKS) {
+                val h = block % 2
+                for ((i, music) in listOf(true, true, false, false).shuffled().withIndex()) {
+                    if (abortParty) { end = "stopped by you"; break@blocks }
+                    val r = TestRound(rounds.size + 1, System.currentTimeMillis(), names[h], music)
+                    val line = "Round ${r.no} of $total · ${r.host} as host · ${if (music) "music" else "silent"}"
+                    log("Auto test: $line")
+                    mainHandler.post { channel.invokeMethod("test", line) }
+                    if (!testHost(speakers[h], speakers[1 - h], phone)) {
+                        end = if (abortParty) "stopped by you" else "stopped: no contact with ${names[h]}"
+                        break@blocks
+                    }
+                    if (i == 0) testPower(names[h])?.let { power += it }
+                    rounds += r
+                    testRound(r, speakers[h], speakers[1 - h], phone)
+                    if (abortParty && !r.held) { r.tried = false; r.result = "stopped by you" }
+                    log("Auto test: round ${r.no}: ${r.result}")
+                    save()
+                }
+            }
+            if (end == "running") end = "finished"
+        } finally {
+            if (end == "running") end = "stopped by an error"
+            mediaKey(getSystemService(Context.AUDIO_SERVICE) as AudioManager, KeyEvent.KEYCODE_MEDIA_PAUSE)
+            save()
+        }
+        return "Auto test $end – ${rounds.size} of $total rounds. Tap COPY RESULT."
+    }
+
+    /** Batteri och laddare för värden i blocket (laddaren är en misstänkt orsak, analysen 2026-12-17). */
+    private fun testPower(name: String): String? {
+        val s = session ?: return null
+        return try {
+            val level = s.battery()
+            val charger = when (s.charger()) { true -> "charger in"; false -> "charger out"; null -> "charger ?" }
+            "$name ${level ?: "?"}% $charger firmware ${s.firmware}"
+        } catch (e: Exception) {
+            testClose()
+            null
+        }
+    }
+
+    /** Ser till att [host] har kontrollkanalen och telefonens ljud, och att [other] inte har telefonen. */
+    private fun testHost(host: String, other: String, phone: ByteArray): Boolean {
+        val open = session
+        if (open != null && sessionAddress.equals(host, ignoreCase = true)) return true
+        val adapter = adapter() ?: return false
+        val device = adapter.getRemoteDevice(host)
+        val otherDevice = adapter.getRemoteDevice(other)
+        if (open != null) {
+            log("Auto test: changing host …")
+            try { open.disconnectDevice(phone) } catch (_: Exception) { /* kanalen stängs av just detta */ }
+        }
+        testClose()
+        for (attempt in 1..4) {
+            if (attempt > 1) {
+                log("Auto test: no contact – trying again in ${10 * (attempt - 1)} s …")
+                val until = System.currentTimeMillis() + 10_000L * (attempt - 1)
+                while (System.currentTimeMillis() < until && !abortParty) Thread.sleep(250)
+            }
+            if (abortParty) return false
+            dropSoundFrom(otherDevice)
+            if (audioConnected(device) != true) tryConnectAudio(device) { abortParty }
+            val s = openSession(device) ?: continue
+            session = s
+            sessionAddress = host
+            attach(s)
+            try {
+                clearOnConnect(s)
+                s.quietPrompts()
+                if (audioConnected(device) == false) speakerConnectsPhone(s)
+                s.requestPlayback()
+                return true
+            } catch (e: Exception) {
+                log("Auto test: lost the host (${e.message ?: e.javaClass.simpleName}).")
+                testClose()
+            }
+        }
+        return false
+    }
+
+    private fun dropSoundFrom(d: BluetoothDevice) {
+        val proxy = a2dp ?: return
+        if (audioConnected(d) != true) return
+        askDropSound(proxy, d)
+        val until = System.currentTimeMillis() + 5000
+        while (audioConnected(d) == true && System.currentTimeMillis() < until && !abortParty) Thread.sleep(250)
+    }
+
+    private fun testRound(r: TestRound, host: String, other: String, phone: ByteArray) {
+        val s = session ?: run { r.result = "connection lost before the link"; return }
+        val partner = parseAddress(other) ?: return
+        val adapter = adapter() ?: return
+        val hostDevice = adapter.getRemoteDevice(host)
+        val events = mutableListOf<Pair<Long, String>>()
+        testLog = events
+        testPartner = partner
+        var linkedAt = 0L
+        try {
+            if (s.paired().any { it.connected && it.address.contentEquals(partner) }) {
+                s.unlink(partner)
+                s.settle(3000)
+            }
+            dropSoundFrom(adapter.getRemoteDevice(other))
+            if (!ensurePhoneAudio(auto = true)) { r.result = "phone's sound not connected"; return }
+            waitForPhoneAudio(s, phone)
+            if (r.music) {
+                resumeMusic(s)
+                s.settle(6000)
+                if (!musicActive()) { r.result = "the music didn't start"; return }
+            }
+            pauseMusic(s)
+            if (abortParty) return
+
+            r.tried = true
+            val t0 = System.currentTimeMillis()
+            if (!s.party(partner, phone) { abortParty }) {
+                r.result = "LINK FAILED after ${testSeconds(System.currentTimeMillis() - t0)} s"
+                return
+            }
+            linkedAt = System.currentTimeMillis()
+            r.linkMs = linkedAt - t0
+            testDrop = null
+            var resumed = false
+            while (System.currentTimeMillis() - linkedAt < TEST_HOLD_MS) {
+                if (abortParty) return
+                s.settle(250)
+                val drop = testDrop
+                    ?: if (audioConnected(hostDevice) == false) System.currentTimeMillis() to "phone's sound dropped" else null
+                if (drop != null) {
+                    r.heldMs = drop.first - linkedAt
+                    r.result = "DROPPED after ${testSeconds(r.heldMs)} s: ${drop.second}"
+                    return
+                }
+                if (r.music && !resumed && System.currentTimeMillis() - linkedAt >= 3000) {
+                    resumed = true
+                    resumeMusic(s)
+                }
+            }
+            r.heldMs = TEST_HOLD_MS
+            val silent = r.music && !musicActive()
+            val still = try { s.paired().any { it.connected && it.address.contentEquals(partner) } } catch (e: NoAnswer) { null }
+            if (still == false) {
+                r.result = "DROPPED within 30 s: partner missing at the final check"
+                return
+            }
+            r.held = true
+            r.result = "held 30 s" + (if (still == null) " (host didn't answer the final check)" else "") +
+                (if (silent) " (music wasn't playing at the end)" else "")
+        } catch (e: NoAnswer) {
+            r.result = "host busy before the link"
+        } catch (e: Exception) {
+            val why = "control channel lost (${e.message ?: e.javaClass.simpleName})"
+            if (linkedAt > 0) r.heldMs = System.currentTimeMillis() - linkedAt
+            r.result = when {
+                linkedAt > 0 -> "DROPPED after ${testSeconds(r.heldMs)} s: $why"
+                r.tried -> "LINK FAILED: $why"
+                else -> "$why before the link"
+            }
+            testClose()
+        } finally {
+            testLog = null
+            testPartner = null
+            if (!r.held) {
+                val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+                r.trail = synchronized(events) { events.takeLast(12).map { (t, m) -> "${stamp.format(Date(t))}  $m" } }
+            }
+            // Samma utgångsläge inför nästa varv: tyst, isärkopplat, 5 s vila.
+            mediaKey(getSystemService(Context.AUDIO_SERVICE) as AudioManager, KeyEvent.KEYCODE_MEDIA_PAUSE)
+            try {
+                session?.let {
+                    if (r.tried) it.unlink(partner)
+                    if (!abortParty) it.settle(5000)
+                }
+            } catch (e: Exception) {
+                log("Auto test: channel lost while unlinking (${e.message ?: e.javaClass.simpleName}).")
+                testClose()
+            }
+        }
+    }
+
+    private fun testSeconds(ms: Long) = String.format(Locale.US, "%.1f", ms / 1000.0)
+
+    private fun testReport(
+        rounds: List<TestRound>, power: List<String>, names: List<String>, build: Int, total: Int, end: String,
+    ) = buildString {
+        appendLine("BOSSMAN AUTO TEST · build $build · Android ${Build.VERSION.RELEASE} · ${rounds.size} of $total rounds · $end")
+        appendLine()
+        appendLine("host | mode | tried | linked | held 30 s | median link time")
+        for (name in names) for (music in listOf(true, false)) {
+            val g = rounds.filter { it.host == name && it.music == music && it.tried }
+            val times = g.filter { it.linkMs >= 0 }.map { it.linkMs }.sorted()
+            val median = if (times.isEmpty()) "-" else "${testSeconds(times[times.size / 2])} s"
+            appendLine("$name | ${if (music) "music" else "silent"} | ${g.size} | ${times.size} | ${g.count { it.held }} | $median")
+        }
+        appendLine()
+        power.forEach { appendLine("Host power: $it") }
+        appendLine()
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        for (r in rounds) {
+            val link = if (r.linkMs >= 0) " · linked in ${testSeconds(r.linkMs)} s" else ""
+            appendLine("#${r.no} ${stamp.format(Date(r.at))} ${r.host} ${if (r.music) "music" else "silent"}$link · ${r.result}")
+            r.trail.forEach { appendLine("      $it") }
+        }
     }
 
     /**
@@ -1267,6 +1581,10 @@ class MainActivity : FlutterActivity() {
         /** Paus → stängd ljudström tog ca 3 s i br3 (AVDTP SUSPEND); en sekunds marginal. */
         private const val STREAM_CLOSE_MS = 4000
         private const val KEEPALIVE_MS = 5 * 60 * 1000L
+
+        /** AUTO TEST: 6 block à 4 varv, partyt hålls 30 s (tappen har kommit 3–10 s efter länken). */
+        private const val TEST_BLOCKS = 6
+        private const val TEST_HOLD_MS = 30_000L
 
         /** Tystnad längre än så här = högtalarna får somna, ingen automatik (Niklas 2026-12-17). */
         private const val QUIET_MS = 2 * 60 * 1000L
